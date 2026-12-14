@@ -3,7 +3,13 @@ name: Build X6833B MultiBoot Manager
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional GitHub Release tag (e.g. v1.0)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -14,10 +20,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install ARM64 cross-compiler and DRM headers
+      - name: Install ARM64 cross-compiler and packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross linux-libc-dev-arm64-cross
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross linux-libc-dev-arm64-cross zip
 
       - name: Compile static ARM64 x6833b_bootmgr
         run: |
@@ -29,9 +35,78 @@ jobs:
           file out/x6833b_bootmgr
           ls -lh out/x6833b_bootmgr
 
-      - name: Upload x6833b_bootmgr binary
+      - name: Package Universal Recovery Installer & Uninstaller ZIPs
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${{ inputs.release_tag }}" ]; then
+            TAG="${{ inputs.release_tag }}"
+          fi
+          case "$TAG" in
+            v*) VER="$TAG" ;;
+            *)  VER="v1.0" ;;
+          esac
+
+          # Normalize LF line endings on shell scripts
+          sed -i 's/\r$//' installer/install/META-INF/com/google/android/update-binary
+          sed -i 's/\r$//' installer/uninstall/META-INF/com/google/android/update-binary
+          sed -i 's/\r$//' scripts/mb_install.sh
+          chmod 0755 installer/install/META-INF/com/google/android/update-binary
+          chmod 0755 installer/uninstall/META-INF/com/google/android/update-binary
+          chmod 0755 scripts/mb_install.sh
+
+          # Build Installer ZIP
+          rm -rf stage_install stage_uninstall
+          mkdir -p stage_install/bin stage_install/scripts
+          cp -r installer/install/META-INF stage_install/
+          cp out/x6833b_bootmgr stage_install/bin/
+          cp scripts/mb_install.sh stage_install/scripts/
+          (cd stage_install && zip -r9 "../out/X6833B-MultiBoot-${VER}-Installer.zip" .)
+
+          # Build Uninstaller ZIP
+          mkdir -p stage_uninstall
+          cp -r installer/uninstall/META-INF stage_uninstall/
+          (cd stage_uninstall && zip -r9 "../out/X6833B-MultiBoot-${VER}-Uninstaller.zip" .)
+
+          ls -lh out/
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: x6833b_bootmgr-arm64
-          path: out/x6833b_bootmgr
+          name: x6833b_multiboot-release
+          path: |
+            out/x6833b_bootmgr
+            out/X6833B-MultiBoot-*.zip
           retention-days: 30
+
+      - name: Publish GitHub Release (on tag or workflow_dispatch release_tag)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${{ inputs.release_tag }}" ]; then
+            TAG="${{ inputs.release_tag }}"
+          fi
+          NOTES=$(cat <<'EOF'
+          ## X6833B MultiBoot Manager (Infinix Note 30 / MT6789)
+
+          Live-verified native `1080x2460` DRM/KMS graphical Boot Menu + `FIEMAP` + kernel `dm-linear` MultiBoot for **Infinix Note 30 (`X6833B`)**.
+          Zero `lk` bootloader patching, zero stock `vendor` modification, **supports both Slot `_a` and Slot `_b`**, works with **KernelSU / KernelSU-Next** and **Stock non-rooted** `boot.img`!
+
+          ### Live-Verified Dual Boot
+          - **ROM 1 (Primary):** AxionOS 2.9 (Android 16) on `super` + encrypted `userdata` (`128 GiB`)
+          - **ROM 2 (Secondary):** HyperOS 4 Global `OS4.0.1.0.XFOMIXM` (Android 17) on `/multiboot/roms/hyperos4_global/` with isolated encrypted `f2fs` `userdata_gsi` (`0` crashes, 120 Hz display, RIL, Wi-Fi, Audio, Camera, Fingerprint, GMS all verified!)
+
+          ### Downloads
+          - **`X6833B-MultiBoot-*-Installer.zip`** — Flash in OrangeFox / TWRP Recovery (auto-detects `boot_a`/`boot_b` and KernelSU/Stock; saves backup to `/sdcard/X6833B_MultiBoot_Backup/`).
+          - **`X6833B-MultiBoot-*-Uninstaller.zip`** — Flash in OrangeFox / TWRP Recovery to cleanly remove MultiBoot and restore your original `boot`.
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/X6833B-MultiBoot-*.zip out/x6833b_bootmgr --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" out/X6833B-MultiBoot-*.zip out/x6833b_bootmgr \
+              --title "X6833B MultiBoot Manager ${TAG}" \
+              --notes "$NOTES"
+          fi

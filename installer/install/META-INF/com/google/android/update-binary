@@ -1,0 +1,129 @@
+#!/sbin/sh
+# X6833B MultiBoot Manager v1.0 — Universal Recovery Installer
+# Supports Slot _a & Slot _b, KernelSU / KernelSU-Next / Magisk / Stock Unrooted!
+
+OUTFD="$2"
+ZIPFILE="$3"
+
+ui_print() {
+    echo "ui_print $1" > "/proc/self/fd/${OUTFD}"
+    echo "ui_print" > "/proc/self/fd/${OUTFD}"
+}
+
+abort() {
+    ui_print " "
+    ui_print "[!] ERROR: $1"
+    rm -rf /tmp/x6833b_mb_install
+    exit 1
+}
+
+ui_print "============================================"
+ui_print "   X6833B MultiBoot Manager v1.0 Installer  "
+ui_print "   Infinix Note 30 (MT6789) - Slot A & B    "
+ui_print "============================================"
+ui_print " "
+
+# 1. Locate magiskboot (built into OrangeFox / TWRP)
+MAGISKBOOT=""
+for cand in /system/bin/magiskboot /sbin/magiskboot /usr/bin/magiskboot "$(which magiskboot 2>/dev/null)"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        MAGISKBOOT="$cand"
+        break
+    fi
+done
+[ -n "$MAGISKBOOT" ] || abort "magiskboot not found! Please flash from OrangeFox or TWRP recovery."
+ui_print "- Using magiskboot: $MAGISKBOOT"
+
+# 2. Detect active A/B slot (works on both Slot _a and Slot _b!)
+SLOT="$(getprop ro.boot.slot_suffix 2>/dev/null || true)"
+if [ -z "$SLOT" ]; then
+    SLOT="$(grep -o 'androidboot.slot_suffix=_[ab]' /proc/cmdline 2>/dev/null | cut -d= -f2 || true)"
+fi
+BOOT_DEV="/dev/block/by-name/boot${SLOT}"
+[ -e "$BOOT_DEV" ] || abort "Boot partition not found: $BOOT_DEV"
+ui_print "- Detected active slot: ${SLOT:-non-A/B} ($BOOT_DEV)"
+
+# 3. Extract installer payload
+WORK="/tmp/x6833b_mb_install"
+rm -rf "$WORK"
+mkdir -p "$WORK"
+unzip -o "$ZIPFILE" "bin/x6833b_bootmgr" "scripts/mb_install.sh" -d "$WORK" >/dev/null 2>&1 \
+    || abort "Failed to extract payload from ZIP"
+BOOTMGR="$WORK/bin/x6833b_bootmgr"
+chmod 0755 "$BOOTMGR"
+
+# 4. Dump current boot image + create one-time stock backup
+cd "$WORK" || abort "Cannot cd to $WORK"
+ui_print "- Reading $BOOT_DEV ..."
+dd if="$BOOT_DEV" of="$WORK/boot.img" bs=1M 2>/dev/null || abort "Failed to read $BOOT_DEV"
+
+BACKUP_DIR="/sdcard/X6833B_MultiBoot_Backup"
+if [ -d /sdcard ]; then
+    mkdir -p "$BACKUP_DIR" 2>/dev/null || true
+    if [ ! -f "${BACKUP_DIR}/boot${SLOT}_original.img" ]; then
+        cp "$WORK/boot.img" "${BACKUP_DIR}/boot${SLOT}_original.img" 2>/dev/null && \
+            ui_print "- Saved backup: ${BACKUP_DIR}/boot${SLOT}_original.img"
+    fi
+    cp "$WORK/scripts/mb_install.sh" "${BACKUP_DIR}/mb_install.sh" 2>/dev/null || true
+fi
+
+# 5. Unpack boot image and detect KernelSU vs Stock vs Upgrade
+ui_print "- Unpacking boot${SLOT}.img ..."
+"$MAGISKBOOT" unpack "$WORK/boot.img" >/dev/null 2>&1 || abort "magiskboot unpack failed"
+[ -f "$WORK/ramdisk.cpio" ] || abort "ramdisk.cpio not found in boot${SLOT}.img"
+
+has_entry() {
+    "$MAGISKBOOT" cpio "$WORK/ramdisk.cpio" "exists $1" >/dev/null 2>&1
+}
+
+if has_entry init.android; then
+    if has_entry init.real; then
+        ui_print "- Upgrading MultiBoot (KernelSU chain: /init -> /init.real -> /init.android)"
+        "$MAGISKBOOT" cpio "$WORK/ramdisk.cpio" "add 0755 init.real $BOOTMGR" >/dev/null 2>&1 \
+            || abort "Failed to update /init.real"
+    else
+        ui_print "- Upgrading MultiBoot (Stock chain: /init -> /init.android)"
+        "$MAGISKBOOT" cpio "$WORK/ramdisk.cpio" "add 0755 init $BOOTMGR" >/dev/null 2>&1 \
+            || abort "Failed to update /init"
+    fi
+elif has_entry init.real; then
+    ui_print "- Detected KernelSU / KernelSU-Next (/init.real present)"
+    ui_print "- Chaining: /init (KSU) -> /init.real (MultiBoot) -> /init.android"
+    "$MAGISKBOOT" cpio "$WORK/ramdisk.cpio" \
+        "mv init.real init.android" \
+        "add 0755 init.real $BOOTMGR" >/dev/null 2>&1 \
+        || abort "Failed to patch KernelSU ramdisk"
+elif has_entry init; then
+    ui_print "- Detected Stock / Non-KSU boot (/init present)"
+    ui_print "- Chaining: /init (MultiBoot) -> /init.android"
+    "$MAGISKBOOT" cpio "$WORK/ramdisk.cpio" \
+        "mv init init.android" \
+        "add 0755 init $BOOTMGR" >/dev/null 2>&1 \
+        || abort "Failed to patch stock ramdisk"
+else
+    abort "Neither /init nor /init.real found in ramdisk.cpio!"
+fi
+
+# 6. Repack and flash boot image
+ui_print "- Repacking boot${SLOT}.img ..."
+"$MAGISKBOOT" repack "$WORK/boot.img" "$WORK/new_boot.img" >/dev/null 2>&1 \
+    || abort "magiskboot repack failed"
+
+ui_print "- Flashing patched boot image to $BOOT_DEV ..."
+dd if="$WORK/new_boot.img" of="$BOOT_DEV" bs=1M 2>/dev/null || abort "Failed to write $BOOT_DEV"
+sync
+
+# 7. Check multiboot storage partition status
+if [ -e /dev/block/by-name/multiboot ]; then
+    ui_print "- /dev/block/by-name/multiboot detected: READY!"
+else
+    ui_print "- Note: 'multiboot' GPT partition not created yet."
+    ui_print "  Primary ROM will boot normally; run gpt_multiboot.py to add ROM 2+."
+fi
+
+rm -rf "$WORK"
+ui_print " "
+ui_print "============================================"
+ui_print "  Done! Reboot to see X6833B MultiBoot Menu "
+ui_print "============================================"
+exit 0

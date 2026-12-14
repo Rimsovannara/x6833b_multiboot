@@ -1246,6 +1246,41 @@ static int load_default_entry(int mb_mounted) {
     return 0;
 }
 
+static int read_proc_file(const char *path, char *buf, size_t sz) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sz - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    return (int)n;
+}
+
+/* Match AOSP first_stage_init: pass straight through on Recovery or Offline Charger boot! */
+static int is_normal_android_boot(void) {
+    char cfg[8192];
+    size_t len = 0;
+    len += (size_t)read_proc_file("/proc/bootconfig", cfg + len, sizeof(cfg) - len);
+    if (len < sizeof(cfg) - 2) {
+        cfg[len++] = '\n';
+        cfg[len] = '\0';
+        len += (size_t)read_proc_file("/proc/cmdline", cfg + len, sizeof(cfg) - len);
+    }
+
+    if (strstr(cfg, "androidboot.mode = \"charger\"") ||
+        strstr(cfg, "androidboot.mode=charger") ||
+        strstr(cfg, "kpoc_charger")) {
+        return 0;
+    }
+
+    if (access("/system/bin/recovery", F_OK) == 0 || access("/sbin/recovery", F_OK) == 0) {
+        int force_normal = (strstr(cfg, "androidboot.force_normal_boot = \"1\"") != NULL ||
+                            strstr(cfg, "androidboot.force_normal_boot=1") != NULL);
+        if (!force_normal) return 0;
+    }
+    return 1;
+}
+
 /* -------------------------------------------------------------------------
  * Main PID 1 Entrypoint
  * ------------------------------------------------------------------------- */
@@ -1253,9 +1288,19 @@ int main(int argc, char **argv) {
     (void)argc;
 
     mkdir("/proc", 0755);
+    mount("proc", "/proc", "proc", 0, NULL);
+
+    /* Bypass MultiBoot completely during Recovery or Offline Charger boot (<1ms) */
+    if (!is_normal_android_boot()) {
+        umount2("/proc", MNT_DETACH);
+        argv[0] = NEXT_INIT_PATH;
+        execv(NEXT_INIT_PATH, argv);
+        execv("/init.real", argv);
+        return 1;
+    }
+
     mkdir("/sys", 0755);
     mkdir("/dev", 0755);
-    mount("proc", "/proc", "proc", 0, NULL);
     mount("sysfs", "/sys", "sysfs", 0, NULL);
     /* Android GKI 5.10 has no devtmpfs: mount tmpfs and mknod /dev nodes from /sys */
     if (mount("devtmpfs", "/dev", "devtmpfs", 0, "mode=0755") != 0) {

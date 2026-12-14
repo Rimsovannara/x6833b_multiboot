@@ -1,0 +1,84 @@
+#!/sbin/sh
+# X6833B MultiBoot Manager v1.0 — Universal Recovery Uninstaller
+# Cleanly removes x6833b_bootmgr from boot_a or boot_b (restoring KernelSU or Stock init)
+
+OUTFD="$2"
+
+ui_print() {
+    echo "ui_print $1" > "/proc/self/fd/${OUTFD}"
+    echo "ui_print" > "/proc/self/fd/${OUTFD}"
+}
+
+abort() {
+    ui_print " "
+    ui_print "[!] ERROR: $1"
+    rm -rf /tmp/x6833b_mb_uninstall
+    exit 1
+}
+
+ui_print "============================================"
+ui_print "  X6833B MultiBoot Manager v1.0 Uninstaller "
+ui_print "============================================"
+ui_print " "
+
+MAGISKBOOT=""
+for cand in /system/bin/magiskboot /sbin/magiskboot /usr/bin/magiskboot "$(which magiskboot 2>/dev/null)"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        MAGISKBOOT="$cand"
+        break
+    fi
+done
+[ -n "$MAGISKBOOT" ] || abort "magiskboot not found! Flash from OrangeFox or TWRP recovery."
+
+SLOT="$(getprop ro.boot.slot_suffix 2>/dev/null || true)"
+if [ -z "$SLOT" ]; then
+    SLOT="$(grep -o 'androidboot.slot_suffix=_[ab]' /proc/cmdline 2>/dev/null | cut -d= -f2 || true)"
+fi
+BOOT_DEV="/dev/block/by-name/boot${SLOT}"
+[ -e "$BOOT_DEV" ] || abort "Boot partition not found: $BOOT_DEV"
+ui_print "- Detected active slot: ${SLOT:-non-A/B} ($BOOT_DEV)"
+
+WORK="/tmp/x6833b_mb_uninstall"
+rm -rf "$WORK"
+mkdir -p "$WORK"
+cd "$WORK" || abort "Cannot cd to $WORK"
+
+dd if="$BOOT_DEV" of="$WORK/boot.img" bs=1M 2>/dev/null || abort "Failed to read $BOOT_DEV"
+"$MAGISKBOOT" unpack "$WORK/boot.img" >/dev/null 2>&1 || abort "magiskboot unpack failed"
+[ -f "$WORK/ramdisk.cpio" ] || abort "ramdisk.cpio not found"
+
+has_entry() {
+    "$MAGISKBOOT" cpio "$WORK/ramdisk.cpio" "exists $1" >/dev/null 2>&1
+}
+
+if ! has_entry init.android; then
+    ui_print "- MultiBoot is not installed on boot${SLOT} (no /init.android found)."
+    rm -rf "$WORK"
+    exit 0
+fi
+
+if has_entry init.real; then
+    ui_print "- Restoring KernelSU chain (/init.android -> /init.real)"
+    "$MAGISKBOOT" cpio "$WORK/ramdisk.cpio" \
+        "rm init.real" \
+        "mv init.android init.real" >/dev/null 2>&1 \
+        || abort "Failed to restore KernelSU ramdisk"
+else
+    ui_print "- Restoring Stock init (/init.android -> /init)"
+    "$MAGISKBOOT" cpio "$WORK/ramdisk.cpio" \
+        "rm init" \
+        "mv init.android init" >/dev/null 2>&1 \
+        || abort "Failed to restore stock ramdisk"
+fi
+
+"$MAGISKBOOT" repack "$WORK/boot.img" "$WORK/new_boot.img" >/dev/null 2>&1 \
+    || abort "magiskboot repack failed"
+dd if="$WORK/new_boot.img" of="$BOOT_DEV" bs=1M 2>/dev/null || abort "Failed to write $BOOT_DEV"
+sync
+rm -rf "$WORK"
+
+ui_print " "
+ui_print "============================================"
+ui_print "  MultiBoot cleanly removed from boot${SLOT}!"
+ui_print "============================================"
+exit 0
