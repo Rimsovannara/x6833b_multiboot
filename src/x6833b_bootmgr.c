@@ -129,39 +129,100 @@ static void write_str_file(const char *path, const char *val) {
 }
 
 /* -------------------------------------------------------------------------
- * Kernel module loader (/lib/modules/modules.load)
+ * Kernel module loader (/lib/modules/modules.dep + multi-pass modules.load)
+ * Resolves out-of-order dependencies (e.g. blocktag -> ufs, clkbuf/mtk_sync -> drm)
  * ------------------------------------------------------------------------- */
+static int try_insmod_file(const char *rel_or_base) {
+    char path[512];
+    if (rel_or_base[0] == '/') {
+        snprintf(path, sizeof(path), "%s", rel_or_base);
+    } else {
+        snprintf(path, sizeof(path), "%s/%s", MODULES_DIR, rel_or_base);
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        const char *slash = strrchr(rel_or_base, '/');
+        if (slash) {
+            snprintf(path, sizeof(path), "%s/%s", MODULES_DIR, slash + 1);
+            fd = open(path, O_RDONLY | O_CLOEXEC);
+        }
+        if (fd < 0) return -1;
+    }
+    long ret = syscall(SYS_finit_module, fd, "", 0);
+    int err = errno;
+    close(fd);
+    if (ret == 0) return 1;        /* newly loaded */
+    if (err == EEXIST) return 0;   /* already loaded */
+    return -1;                     /* unmet dep or non-fatal hw mismatch */
+}
+
 static void load_kernel_modules(void) {
+    /* Collect all module names from modules.load AND modules.dep */
+    char mods[320][128];
+    int nmods = 0;
+
     FILE *f = fopen(MODULES_LOAD, "r");
     if (!f) {
-        klog("modules.load not found (%s), skipping module load", strerror(errno));
+        klog("modules.load not found (%s)", strerror(errno));
         return;
     }
-    char line[256];
-    int loaded = 0, existed = 0, failed = 0;
-    while (fgets(line, sizeof(line), f)) {
+    char line[512];
+    while (fgets(line, sizeof(line), f) && nmods < 320) {
         char *s = line;
         while (*s == ' ' || *s == '\t') s++;
         char *e = s + strlen(s);
         while (e > s && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = '\0';
         if (!*s || *s == '#') continue;
-
-        char path[512];
-        snprintf(path, sizeof(path), "%s/%s", MODULES_DIR, s);
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;
-        long ret = syscall(SYS_finit_module, fd, "", 0);
-        if (ret == 0) {
-            loaded++;
-        } else if (errno == EEXIST) {
-            existed++;
-        } else {
-            failed++;
-        }
-        close(fd);
+        snprintf(mods[nmods++], sizeof(mods[0]), "%.120s", s);
     }
     fclose(f);
-    klog("modules.load: loaded=%d existed=%d failed=%d", loaded, existed, failed);
+
+    /* Also append any extra dependency .ko files referenced in modules.dep */
+    FILE *df = fopen(MODULES_DIR "/modules.dep", "r");
+    if (df) {
+        while (fgets(line, sizeof(line), df) && nmods < 320) {
+            char *colon = strchr(line, ':');
+            if (!colon) continue;
+            char *p = colon + 1;
+            char *tok;
+            while ((tok = strtok(p, " \t\r\n")) != NULL) {
+                p = NULL;
+                const char *bn = strrchr(tok, '/');
+                bn = bn ? bn + 1 : tok;
+                int dup = 0;
+                for (int i = 0; i < nmods; i++) {
+                    if (strcmp(mods[i], bn) == 0) { dup = 1; break; }
+                }
+                if (!dup && nmods < 320) {
+                    snprintf(mods[nmods++], sizeof(mods[0]), "%.120s", bn);
+                }
+            }
+        }
+        fclose(df);
+    }
+
+    uint8_t done[320] = {0};
+    int total_loaded = 0, passes = 0;
+    for (int pass = 0; pass < 8; pass++) {
+        int pass_loaded = 0;
+        passes = pass + 1;
+        for (int i = 0; i < nmods; i++) {
+            if (done[i]) continue;
+            int r = try_insmod_file(mods[i]);
+            if (r == 1) {
+                done[i] = 1;
+                pass_loaded++;
+                total_loaded++;
+            } else if (r == 0) {
+                done[i] = 1;
+            }
+        }
+        if (pass_loaded == 0) break;
+    }
+
+    int remaining = 0;
+    for (int i = 0; i < nmods; i++) if (!done[i]) remaining++;
+    klog("modules: total=%d loaded=%d remaining=%d passes=%d", nmods, total_loaded, remaining, passes);
 }
 
 /* -------------------------------------------------------------------------
