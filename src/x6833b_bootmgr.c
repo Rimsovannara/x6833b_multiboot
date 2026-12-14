@@ -1,0 +1,1086 @@
+/*
+ * X6833B MultiBoot Manager v1.0 — First-Stage DRM/KMS + dm-linear Boot Menu
+ * Target: Infinix Note 30 (X6833B / MediaTek Helio G99 MT6789 / Linux 5.10.209)
+ *
+ * Chains cleanly inside boot_b.img ramdisk:
+ *   /init (KernelSU ksuinit) -> /init.real (x6833b_bootmgr) -> /init.android (first_stage_init)
+ *
+ * Features:
+ *   - Loads /lib/modules/modules.load in order (UFS, DRM display, backlight, keys)
+ *   - Scans GPT partition "multiboot" (ext4) for /roms/<id>/rom.cfg secondary ROMs
+ *   - Renders crisp 1080x2460 DRM/KMS boot menu (Volume Up/Down + Power, 5s timeout)
+ *   - Primary ROM: passes straight through to /init.android (100% stock super + encrypted userdata)
+ *   - Secondary ROMs: maps system/product/system_ext/metadata/userdata images via FS_IOC_FIEMAP +
+ *     kernel dm-linear (/dev/mapper/control) at native UFS 2.2 speed, prepares /metadata/gsi/dsu/booted
+ *     (immutable) + lp_names=userdata_gsi, rewrites /first_stage_ramdisk/fstab.mt6789 in RAM,
+ *     unmounts multiboot, drops DRM master, and execs /init.android.
+ *   - Built-in Recovery & Fastboot reboot entries + fail-safe fallthrough to Primary ROM.
+ */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/dm-ioctl.h>
+#include <linux/fiemap.h>
+#include <linux/fs.h>
+#include <linux/input.h>
+#include <linux/reboot.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <drm/drm.h>
+#include <drm/drm_mode.h>
+
+#include "font8x8.h"
+
+#define NEXT_INIT_PATH "/init.android"
+#define FSTAB_PATH "/first_stage_ramdisk/fstab.mt6789"
+#define MODULES_DIR "/lib/modules"
+#define MODULES_LOAD "/lib/modules/modules.load"
+#define MB_MNT "/mnt/mb"
+#define MB_META_MNT "/mnt/mb_meta"
+#define MAX_ROMS 16
+#define MAX_INPUT_FDS 16
+#define TIMEOUT_SEC 5
+
+/* Colors (0x00RRGGBB) */
+#define COL_BG        0x0D1117
+#define COL_CARD      0x161B22
+#define COL_BORDER    0x30363D
+#define COL_ACCENT    0x2F81F7
+#define COL_SEL_BG    0x1F3A5F
+#define COL_TEXT      0xF0F6FC
+#define COL_MUTED     0x8B949E
+#define COL_GREEN     0x3FB950
+#define COL_ORANGE    0xD29922
+
+static int kmsg_fd = -1;
+
+static void klog(const char *fmt, ...) {
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf), "X6833B_BOOTMGR: ");
+    va_list ap;
+    va_start(ap, fmt);
+    n += vsnprintf(buf + n, sizeof(buf) - (size_t)n, fmt, ap);
+    va_end(ap);
+    if (n > 0 && n < (int)sizeof(buf) - 1 && buf[n - 1] != '\n') {
+        buf[n++] = '\n';
+        buf[n] = '\0';
+    }
+    if (kmsg_fd < 0) {
+        kmsg_fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    }
+    if (kmsg_fd >= 0) {
+        ssize_t ignored = write(kmsg_fd, buf, (size_t)n);
+        (void)ignored;
+    }
+}
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static void msleep(int ms) {
+    struct timespec ts = { .tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+
+static void mkdir_p(const char *path, mode_t mode) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, mode);
+            *p = '/';
+        }
+    }
+    mkdir(tmp, mode);
+}
+
+static void write_str_file(const char *path, const char *val) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        ssize_t ignored = write(fd, val, strlen(val));
+        (void)ignored;
+        close(fd);
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Kernel module loader (/lib/modules/modules.load)
+ * ------------------------------------------------------------------------- */
+static void load_kernel_modules(void) {
+    FILE *f = fopen(MODULES_LOAD, "r");
+    if (!f) {
+        klog("modules.load not found (%s), skipping module load", strerror(errno));
+        return;
+    }
+    char line[256];
+    int loaded = 0, existed = 0, failed = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        char *e = s + strlen(s);
+        while (e > s && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = '\0';
+        if (!*s || *s == '#') continue;
+
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", MODULES_DIR, s);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        long ret = syscall(SYS_finit_module, fd, "", 0);
+        if (ret == 0) {
+            loaded++;
+        } else if (errno == EEXIST) {
+            existed++;
+        } else {
+            failed++;
+        }
+        close(fd);
+    }
+    fclose(f);
+    klog("modules.load: loaded=%d existed=%d failed=%d", loaded, existed, failed);
+}
+
+/* -------------------------------------------------------------------------
+ * GPT partition lookup via /sys/class/block/<dev>/uevent PARTNAME=<name>
+ * ------------------------------------------------------------------------- */
+static int find_partition_by_name(const char *partname, char *dev_out, size_t dev_sz,
+                                  unsigned int *maj_out, unsigned int *min_out) {
+    DIR *d = opendir("/sys/class/block");
+    if (!d) return -1;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char uevent_path[256];
+        snprintf(uevent_path, sizeof(uevent_path), "/sys/class/block/%s/uevent", de->d_name);
+        FILE *f = fopen(uevent_path, "r");
+        if (!f) continue;
+        char line[256];
+        unsigned int maj = 0, min = 0;
+        int matched = 0;
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "MAJOR=", 6) == 0) maj = (unsigned int)atoi(line + 6);
+            else if (strncmp(line, "MINOR=", 6) == 0) min = (unsigned int)atoi(line + 6);
+            else if (strncmp(line, "PARTNAME=", 9) == 0) {
+                char *v = line + 9;
+                v[strcspn(v, "\r\n")] = '\0';
+                if (strcmp(v, partname) == 0) matched = 1;
+            }
+        }
+        fclose(f);
+        if (matched && maj > 0) {
+            snprintf(dev_out, dev_sz, "/dev/mb_%s", partname);
+            unlink(dev_out);
+            mknod(dev_out, S_IFBLK | 0600, makedev(maj, min));
+            if (maj_out) *maj_out = maj;
+            if (min_out) *min_out = min;
+            closedir(d);
+            return 0;
+        }
+    }
+    closedir(d);
+    return -1;
+}
+
+/* -------------------------------------------------------------------------
+ * Minimal DRM/KMS Dumb Framebuffer Graphics (1080x2460 XRGB8888)
+ * ------------------------------------------------------------------------- */
+struct drm_ctx {
+    int fd;
+    uint32_t conn_id;
+    uint32_t crtc_id;
+    uint32_t fb_id;
+    uint32_t handle;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+    uint64_t size;
+    uint32_t *fb;
+    struct drm_mode_modeinfo mode;
+};
+
+static int drm_init(struct drm_ctx *ctx) {
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->fd = -1;
+
+    /* Wait up to 3s for /dev/dri/card0 */
+    for (int i = 0; i < 60; i++) {
+        ctx->fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+        if (ctx->fd >= 0) break;
+        msleep(50);
+    }
+    if (ctx->fd < 0) {
+        klog("Cannot open /dev/dri/card0: %s", strerror(errno));
+        return -1;
+    }
+
+    struct drm_mode_card_res res;
+    memset(&res, 0, sizeof(res));
+    if (ioctl(ctx->fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
+        klog("DRM_IOCTL_MODE_GETRESOURCES failed: %s", strerror(errno));
+        close(ctx->fd);
+        ctx->fd = -1;
+        return -1;
+    }
+
+    uint32_t conns[16] = {0}, crtcs[16] = {0}, encs[16] = {0}, fbs[16] = {0};
+    if (res.count_connectors > 16) res.count_connectors = 16;
+    if (res.count_crtcs > 16) res.count_crtcs = 16;
+    if (res.count_encoders > 16) res.count_encoders = 16;
+    if (res.count_fbs > 16) res.count_fbs = 16;
+    res.connector_id_ptr = (uint64_t)(uintptr_t)conns;
+    res.crtc_id_ptr = (uint64_t)(uintptr_t)crtcs;
+    res.encoder_id_ptr = (uint64_t)(uintptr_t)encs;
+    res.fb_id_ptr = (uint64_t)(uintptr_t)fbs;
+    if (ioctl(ctx->fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
+        klog("DRM GETRESOURCES(2) failed");
+        close(ctx->fd);
+        ctx->fd = -1;
+        return -1;
+    }
+
+    int found = 0;
+    for (uint32_t i = 0; i < res.count_connectors; i++) {
+        struct drm_mode_get_connector conn;
+        memset(&conn, 0, sizeof(conn));
+        conn.connector_id = conns[i];
+        if (ioctl(ctx->fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) < 0) continue;
+        if (conn.connection != 1 /* DRM_MODE_CONNECTED */ || conn.count_modes == 0) continue;
+
+        struct drm_mode_modeinfo modes[32];
+        uint32_t c_encs[8] = {0};
+        uint32_t props[32] = {0};
+        uint64_t prop_vals[32] = {0};
+        if (conn.count_modes > 32) conn.count_modes = 32;
+        if (conn.count_encoders > 8) conn.count_encoders = 8;
+        if (conn.count_props > 32) conn.count_props = 32;
+        conn.modes_ptr = (uint64_t)(uintptr_t)modes;
+        conn.encoders_ptr = (uint64_t)(uintptr_t)c_encs;
+        conn.props_ptr = (uint64_t)(uintptr_t)props;
+        conn.prop_values_ptr = (uint64_t)(uintptr_t)prop_vals;
+        if (ioctl(ctx->fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) < 0) continue;
+
+        ctx->conn_id = conn.connector_id;
+        ctx->mode = modes[0];
+        ctx->width = modes[0].hdisplay;
+        ctx->height = modes[0].vdisplay;
+
+        uint32_t enc_id = conn.encoder_id ? conn.encoder_id : (conn.count_encoders ? c_encs[0] : 0);
+        if (enc_id) {
+            struct drm_mode_get_encoder enc;
+            memset(&enc, 0, sizeof(enc));
+            enc.encoder_id = enc_id;
+            if (ioctl(ctx->fd, DRM_IOCTL_MODE_GETENCODER, &enc) == 0) {
+                if (enc.crtc_id) {
+                    ctx->crtc_id = enc.crtc_id;
+                } else {
+                    for (uint32_t c = 0; c < res.count_crtcs; c++) {
+                        if (enc.possible_crtcs & (1U << c)) {
+                            ctx->crtc_id = crtcs[c];
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!ctx->crtc_id && res.count_crtcs > 0) ctx->crtc_id = crtcs[0];
+        found = 1;
+        break;
+    }
+
+    if (!found || !ctx->width || !ctx->height) {
+        klog("No connected DRM display found");
+        close(ctx->fd);
+        ctx->fd = -1;
+        return -1;
+    }
+
+    struct drm_mode_create_dumb creq;
+    memset(&creq, 0, sizeof(creq));
+    creq.width = ctx->width;
+    creq.height = ctx->height;
+    creq.bpp = 32;
+    if (ioctl(ctx->fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) {
+        klog("DRM CREATE_DUMB failed: %s", strerror(errno));
+        close(ctx->fd);
+        ctx->fd = -1;
+        return -1;
+    }
+    ctx->handle = creq.handle;
+    ctx->pitch = creq.pitch;
+    ctx->size = creq.size;
+
+    struct drm_mode_fb_cmd fb_cmd;
+    memset(&fb_cmd, 0, sizeof(fb_cmd));
+    fb_cmd.width = ctx->width;
+    fb_cmd.height = ctx->height;
+    fb_cmd.pitch = ctx->pitch;
+    fb_cmd.bpp = 32;
+    fb_cmd.depth = 24;
+    fb_cmd.handle = ctx->handle;
+    if (ioctl(ctx->fd, DRM_IOCTL_MODE_ADDFB, &fb_cmd) < 0) {
+        klog("DRM ADDFB failed: %s", strerror(errno));
+        close(ctx->fd);
+        ctx->fd = -1;
+        return -1;
+    }
+    ctx->fb_id = fb_cmd.fb_id;
+
+    struct drm_mode_map_dumb mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.handle = ctx->handle;
+    if (ioctl(ctx->fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
+        klog("DRM MAP_DUMB failed: %s", strerror(errno));
+        close(ctx->fd);
+        ctx->fd = -1;
+        return -1;
+    }
+
+    ctx->fb = mmap(NULL, (size_t)ctx->size, PROT_READ | PROT_WRITE, MAP_SHARED, ctx->fd, (off_t)mreq.offset);
+    if (ctx->fb == MAP_FAILED) {
+        klog("DRM mmap failed: %s", strerror(errno));
+        ctx->fb = NULL;
+        close(ctx->fd);
+        ctx->fd = -1;
+        return -1;
+    }
+
+    struct drm_mode_crtc crtc;
+    memset(&crtc, 0, sizeof(crtc));
+    crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&ctx->conn_id;
+    crtc.count_connectors = 1;
+    crtc.fb_id = ctx->fb_id;
+    crtc.crtc_id = ctx->crtc_id;
+    crtc.mode = ctx->mode;
+    crtc.mode_valid = 1;
+    if (ioctl(ctx->fd, DRM_IOCTL_MODE_SETCRTC, &crtc) < 0) {
+        klog("DRM SETCRTC failed: %s", strerror(errno));
+    }
+
+    /* Turn on LCD backlight (~55% of 4095) */
+    write_str_file("/sys/class/leds/lcd-backlight/brightness", "2200");
+    klog("DRM initialized: %ux%u pitch=%u crtc=%u conn=%u",
+         ctx->width, ctx->height, ctx->pitch, ctx->crtc_id, ctx->conn_id);
+    return 0;
+}
+
+static void drm_flush(struct drm_ctx *ctx) {
+    if (!ctx || ctx->fd < 0) return;
+    struct drm_mode_fb_dirty_cmd dirty;
+    memset(&dirty, 0, sizeof(dirty));
+    dirty.fb_id = ctx->fb_id;
+    ioctl(ctx->fd, DRM_IOCTL_MODE_DIRTYFB, &dirty);
+}
+
+static void drm_close(struct drm_ctx *ctx) {
+    if (!ctx || ctx->fd < 0) return;
+    if (ctx->fb) {
+        memset(ctx->fb, 0, (size_t)ctx->size);
+        drm_flush(ctx);
+        munmap(ctx->fb, (size_t)ctx->size);
+        ctx->fb = NULL;
+    }
+    if (ctx->fb_id) {
+        uint32_t fid = ctx->fb_id;
+        ioctl(ctx->fd, DRM_IOCTL_MODE_RMFB, &fid);
+    }
+    if (ctx->handle) {
+        struct drm_mode_destroy_dumb dreq = { .handle = ctx->handle };
+        ioctl(ctx->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+    }
+    ioctl(ctx->fd, DRM_IOCTL_DROP_MASTER, 0);
+    close(ctx->fd);
+    ctx->fd = -1;
+}
+
+static void fill_rect(struct drm_ctx *ctx, int x, int y, int w, int h, uint32_t col) {
+    if (!ctx->fb) return;
+    uint32_t stride = ctx->pitch / 4;
+    int x0 = x < 0 ? 0 : x;
+    int y0 = y < 0 ? 0 : y;
+    int x1 = x + w > (int)ctx->width ? (int)ctx->width : x + w;
+    int y1 = y + h > (int)ctx->height ? (int)ctx->height : y + h;
+    for (int row = y0; row < y1; row++) {
+        uint32_t *dst = ctx->fb + (size_t)row * stride + x0;
+        for (int col_i = x0; col_i < x1; col_i++) {
+            *dst++ = col;
+        }
+    }
+}
+
+static void draw_char(struct drm_ctx *ctx, int x, int y, char c, int scale, uint32_t col) {
+    if (c < 0x20 || c > 0x7E) c = '?';
+    const uint8_t *glyph = FONT8X8[(int)c - 0x20];
+    uint32_t stride = ctx->pitch / 4;
+    for (int r = 0; r < 8; r++) {
+        uint8_t bits = glyph[r];
+        for (int k = 0; k < 8; k++) {
+            if (bits & (0x80 >> k)) {
+                int px = x + k * scale;
+                int py = y + r * scale;
+                for (int sy = 0; sy < scale; sy++) {
+                    int yy = py + sy;
+                    if (yy < 0 || yy >= (int)ctx->height) continue;
+                    for (int sx = 0; sx < scale; sx++) {
+                        int xx = px + sx;
+                        if (xx >= 0 && xx < (int)ctx->width) {
+                            ctx->fb[(size_t)yy * stride + xx] = col;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void draw_text(struct drm_ctx *ctx, int x, int y, const char *s, int scale, uint32_t col) {
+    int cx = x;
+    while (*s) {
+        draw_char(ctx, cx, y, *s, scale, col);
+        cx += 8 * scale;
+        s++;
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Boot Entries (Primary + Secondary ROMs in /mnt/mb/roms/* + Recovery/Fastboot)
+ * ------------------------------------------------------------------------- */
+enum entry_kind {
+    KIND_PRIMARY = 0,
+    KIND_SECONDARY = 1,
+    KIND_RECOVERY = 2,
+    KIND_FASTBOOT = 3,
+};
+
+struct boot_entry {
+    enum entry_kind kind;
+    char id[64];
+    char title[64];
+    char subtitle[80];
+    char dir_path[192];
+};
+
+static struct boot_entry entries[MAX_ROMS];
+static int entry_count = 0;
+
+static void parse_rom_cfg(const char *cfg_path, struct boot_entry *e) {
+    FILE *f = fopen(cfg_path, "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (strncmp(line, "NAME=", 5) == 0) {
+            snprintf(e->title, sizeof(e->title), "%.60s", line + 5);
+        } else if (strncmp(line, "SUBTITLE=", 9) == 0) {
+            snprintf(e->subtitle, sizeof(e->subtitle), "%.76s", line + 9);
+        }
+    }
+    fclose(f);
+}
+
+static void scan_boot_entries(int mb_mounted) {
+    entry_count = 0;
+
+    /* [0] Primary ROM on super + encrypted userdata */
+    entries[entry_count].kind = KIND_PRIMARY;
+    snprintf(entries[entry_count].id, sizeof(entries[0].id), "primary");
+    snprintf(entries[entry_count].title, sizeof(entries[0].title), "Primary ROM (Internal)");
+    snprintf(entries[entry_count].subtitle, sizeof(entries[0].subtitle), "Stock super + encrypted userdata");
+    entry_count++;
+
+    /* [1..N] Secondary ROMs in /mnt/mb/roms/<id>/ */
+    if (mb_mounted) {
+        DIR *d = opendir(MB_MNT "/roms");
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL && entry_count < MAX_ROMS - 2) {
+                if (de->d_name[0] == '.') continue;
+                char sys_img[256];
+                snprintf(sys_img, sizeof(sys_img), MB_MNT "/roms/%s/system.img", de->d_name);
+                if (access(sys_img, R_OK) != 0) continue;
+
+                struct boot_entry *e = &entries[entry_count];
+                memset(e, 0, sizeof(*e));
+                e->kind = KIND_SECONDARY;
+                snprintf(e->id, sizeof(e->id), "%.60s", de->d_name);
+                snprintf(e->title, sizeof(e->title), "%.60s", de->d_name);
+                snprintf(e->subtitle, sizeof(e->subtitle), "Secondary ROM (/multiboot)");
+                snprintf(e->dir_path, sizeof(e->dir_path), MB_MNT "/roms/%s", de->d_name);
+
+                char cfg_path[256];
+                snprintf(cfg_path, sizeof(cfg_path), MB_MNT "/roms/%s/rom.cfg", de->d_name);
+                parse_rom_cfg(cfg_path, e);
+                entry_count++;
+            }
+            closedir(d);
+        }
+    }
+
+    /* Recovery & Fastboot */
+    entries[entry_count].kind = KIND_RECOVERY;
+    snprintf(entries[entry_count].id, sizeof(entries[0].id), "recovery");
+    snprintf(entries[entry_count].title, sizeof(entries[0].title), "OrangeFox Recovery");
+    snprintf(entries[entry_count].subtitle, sizeof(entries[0].subtitle), "Reboot into custom recovery");
+    entry_count++;
+
+    entries[entry_count].kind = KIND_FASTBOOT;
+    snprintf(entries[entry_count].id, sizeof(entries[0].id), "fastboot");
+    snprintf(entries[entry_count].title, sizeof(entries[0].title), "Fastboot / Bootloader");
+    snprintf(entries[entry_count].subtitle, sizeof(entries[0].subtitle), "Reboot into bootloader mode");
+    entry_count++;
+}
+
+static void render_menu(struct drm_ctx *ctx, int selected, int sec_left, int paused, int mb_mounted) {
+    fill_rect(ctx, 0, 0, (int)ctx->width, (int)ctx->height, COL_BG);
+
+    int pad = 56;
+    int card_w = (int)ctx->width - pad * 2;
+
+    /* Header banner */
+    fill_rect(ctx, 0, 0, (int)ctx->width, 280, COL_CARD);
+    fill_rect(ctx, 0, 276, (int)ctx->width, 4, COL_ACCENT);
+    draw_text(ctx, pad, 110, "X6833B MULTIBOOT", 5, COL_TEXT);
+    draw_text(ctx, pad, 178, "Infinix Note 30 (MT6789)  v1.0", 3, COL_MUTED);
+    draw_text(ctx, pad, 224, mb_mounted ? "Storage: /multiboot READY" : "Storage: Primary only (no multiboot part)", 2, mb_mounted ? COL_GREEN : COL_ORANGE);
+
+    /* ROM cards */
+    int y = 340;
+    int row_h = 156;
+    int gap = 22;
+    for (int i = 0; i < entry_count; i++) {
+        int is_sel = (i == selected);
+        uint32_t bg = is_sel ? COL_SEL_BG : COL_CARD;
+        uint32_t brd = is_sel ? COL_ACCENT : COL_BORDER;
+
+        fill_rect(ctx, pad - 4, y - 4, card_w + 8, row_h + 8, brd);
+        fill_rect(ctx, pad, y, card_w, row_h, bg);
+        if (is_sel) {
+            fill_rect(ctx, pad, y, 14, row_h, COL_ACCENT);
+        }
+
+        char line1[80];
+        snprintf(line1, sizeof(line1), "%s %s", is_sel ? ">" : " ", entries[i].title);
+        draw_text(ctx, pad + 28, y + 34, line1, 3, COL_TEXT);
+        draw_text(ctx, pad + 76, y + 92, entries[i].subtitle, 2, COL_MUTED);
+        y += row_h + gap;
+    }
+
+    /* Footer controls + countdown */
+    int fy = (int)ctx->height - 250;
+    fill_rect(ctx, 0, fy, (int)ctx->width, 250, COL_CARD);
+    fill_rect(ctx, 0, fy, (int)ctx->width, 3, COL_BORDER);
+    draw_text(ctx, pad, fy + 44, "VOL+ / VOL- : Select ROM", 3, COL_TEXT);
+    draw_text(ctx, pad, fy + 96, "POWER       : Boot Selected", 3, COL_TEXT);
+
+    char timer_str[64];
+    if (paused) {
+        snprintf(timer_str, sizeof(timer_str), "Timer paused - press POWER to boot");
+        draw_text(ctx, pad, fy + 166, timer_str, 2, COL_ORANGE);
+    } else {
+        snprintf(timer_str, sizeof(timer_str), "Auto-booting in %d s...", sec_left);
+        draw_text(ctx, pad, fy + 166, timer_str, 3, COL_GREEN);
+    }
+
+    drm_flush(ctx);
+}
+
+/* -------------------------------------------------------------------------
+ * Input event polling (Volume Up / Volume Down / Power)
+ * ------------------------------------------------------------------------- */
+static int open_input_devices(struct pollfd *pfds, int max_fds) {
+    int count = 0;
+    DIR *d = opendir("/dev/input");
+    if (!d) return 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && count < max_fds) {
+        if (strncmp(de->d_name, "event", 5) != 0) continue;
+        char path[128];
+        snprintf(path, sizeof(path), "/dev/input/%s", de->d_name);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            pfds[count].fd = fd;
+            pfds[count].events = POLLIN;
+            count++;
+        }
+    }
+    closedir(d);
+    return count;
+}
+
+static int run_menu(struct drm_ctx *ctx, int mb_mounted) {
+    struct pollfd pfds[MAX_INPUT_FDS];
+    int nfds = open_input_devices(pfds, MAX_INPUT_FDS);
+    int selected = 0;
+    int paused = 0;
+    uint64_t deadline = now_ms() + (uint64_t)TIMEOUT_SEC * 1000ULL;
+    int last_sec = TIMEOUT_SEC;
+
+    render_menu(ctx, selected, last_sec, paused, mb_mounted);
+
+    while (1) {
+        if (!paused) {
+            uint64_t now = now_ms();
+            if (now >= deadline) break;
+            int sec_left = (int)((deadline - now + 999) / 1000);
+            if (sec_left != last_sec) {
+                last_sec = sec_left;
+                render_menu(ctx, selected, sec_left, paused, mb_mounted);
+            }
+        }
+
+        int ret = poll(pfds, (nfds_t)nfds, 100);
+        if (ret <= 0) continue;
+
+        int boot_now = 0;
+        for (int i = 0; i < nfds; i++) {
+            if (!(pfds[i].revents & POLLIN)) continue;
+            struct input_event ev;
+            while (read(pfds[i].fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                if (ev.type != EV_KEY || ev.value != 1) continue;
+                if (ev.code == KEY_VOLUMEUP) {
+                    paused = 1;
+                    selected = (selected - 1 + entry_count) % entry_count;
+                    render_menu(ctx, selected, last_sec, paused, mb_mounted);
+                } else if (ev.code == KEY_VOLUMEDOWN) {
+                    paused = 1;
+                    selected = (selected + 1) % entry_count;
+                    render_menu(ctx, selected, last_sec, paused, mb_mounted);
+                } else if (ev.code == KEY_POWER) {
+                    boot_now = 1;
+                    break;
+                }
+            }
+            if (boot_now) break;
+        }
+        if (boot_now) break;
+    }
+
+    for (int i = 0; i < nfds; i++) close(pfds[i].fd);
+    return selected;
+}
+
+/* -------------------------------------------------------------------------
+ * FS_IOC_FIEMAP + Kernel dm-linear (/dev/mapper/control)
+ * Maps any .img file on /dev/block/by-name/multiboot to raw UFS sectors!
+ * ------------------------------------------------------------------------- */
+struct dm_ext {
+    uint64_t logical;
+    uint64_t physical;
+    uint64_t length;
+};
+
+static int dm_create_from_file(const char *dm_name, const char *img_path,
+                               unsigned int blk_maj, unsigned int blk_min,
+                               int readonly, uint64_t *sectors_out) {
+    int fd = open(img_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        klog("dm_create: cannot open %s: %s", img_path, strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) < 0 || st.st_size < 4096) {
+        close(fd);
+        return -1;
+    }
+    uint64_t file_size = (uint64_t)st.st_size;
+    uint64_t total_sectors = file_size / 512ULL;
+
+    struct dm_ext *exts = NULL;
+    size_t ext_cnt = 0, ext_cap = 0;
+
+    uint8_t fbuf[sizeof(struct fiemap) + 128 * sizeof(struct fiemap_extent)];
+    uint64_t start_off = 0;
+    while (start_off < file_size) {
+        struct fiemap *fm = (struct fiemap *)fbuf;
+        memset(fm, 0, sizeof(*fm));
+        fm->fm_start = start_off;
+        fm->fm_length = file_size - start_off;
+        fm->fm_flags = FIEMAP_FLAG_SYNC;
+        fm->fm_extent_count = 128;
+        if (ioctl(fd, FS_IOC_FIEMAP, fm) < 0) {
+            klog("FIEMAP failed on %s: %s", img_path, strerror(errno));
+            free(exts);
+            close(fd);
+            return -1;
+        }
+        if (fm->fm_mapped_extents == 0) break;
+        for (uint32_t i = 0; i < fm->fm_mapped_extents; i++) {
+            struct fiemap_extent *fe = &fm->fm_extents[i];
+            if (fe->fe_flags & FIEMAP_EXTENT_UNKNOWN) {
+                klog("FIEMAP unknown extent in %s", img_path);
+                free(exts);
+                close(fd);
+                return -1;
+            }
+            if (ext_cnt == ext_cap) {
+                ext_cap = ext_cap ? ext_cap * 2 : 64;
+                exts = realloc(exts, ext_cap * sizeof(*exts));
+            }
+            uint64_t len = fe->fe_length;
+            if (fe->fe_logical + len > file_size) len = file_size - fe->fe_logical;
+            exts[ext_cnt++] = (struct dm_ext){ fe->fe_logical, fe->fe_physical, len };
+            start_off = fe->fe_logical + fe->fe_length;
+            if (fe->fe_flags & FIEMAP_EXTENT_LAST) start_off = file_size;
+        }
+    }
+    close(fd);
+
+    if (ext_cnt == 0) {
+        klog("No FIEMAP extents for %s (sparse file not preallocated!)", img_path);
+        free(exts);
+        return -1;
+    }
+
+    mkdir_p("/dev/mapper", 0755);
+    if (access("/dev/mapper/control", F_OK) != 0) {
+        mknod("/dev/mapper/control", S_IFCHR | 0600, makedev(10, 236));
+    }
+    int dm_fd = open("/dev/mapper/control", O_RDWR | O_CLOEXEC);
+    if (dm_fd < 0) {
+        klog("Cannot open /dev/mapper/control: %s", strerror(errno));
+        free(exts);
+        return -1;
+    }
+
+    /* 1. DM_DEV_CREATE */
+    struct dm_ioctl dmi;
+    memset(&dmi, 0, sizeof(dmi));
+    dmi.version[0] = DM_VERSION_MAJOR;
+    dmi.version[1] = DM_VERSION_MINOR;
+    dmi.version[2] = DM_VERSION_PATCHLEVEL;
+    dmi.data_size = sizeof(dmi);
+    dmi.data_start = sizeof(dmi);
+    snprintf(dmi.name, sizeof(dmi.name), "%s", dm_name);
+    if (ioctl(dm_fd, DM_DEV_CREATE, &dmi) < 0) {
+        klog("DM_DEV_CREATE(%s) failed: %s", dm_name, strerror(errno));
+        close(dm_fd);
+        free(exts);
+        return -1;
+    }
+
+    /* 2. Build DM_TABLE_LOAD buffer */
+    size_t tbl_cap = sizeof(struct dm_ioctl) + ext_cnt * (sizeof(struct dm_target_spec) + 64) + 4096;
+    uint8_t *tbuf = calloc(1, tbl_cap);
+    struct dm_ioctl *tdmi = (struct dm_ioctl *)tbuf;
+    tdmi->version[0] = DM_VERSION_MAJOR;
+    tdmi->version[1] = DM_VERSION_MINOR;
+    tdmi->version[2] = DM_VERSION_PATCHLEVEL;
+    tdmi->data_size = (uint32_t)tbl_cap;
+    tdmi->data_start = sizeof(struct dm_ioctl);
+    tdmi->flags = readonly ? DM_READONLY_FLAG : 0;
+    snprintf(tdmi->name, sizeof(tdmi->name), "%s", dm_name);
+
+    uint8_t *cur = tbuf + tdmi->data_start;
+    uint32_t tcount = 0;
+    uint64_t expected_sec = 0;
+    for (size_t i = 0; i < ext_cnt; i++) {
+        uint64_t lsec = exts[i].logical / 512ULL;
+        uint64_t psec = exts[i].physical / 512ULL;
+        uint64_t nsec = exts[i].length / 512ULL;
+        if (nsec == 0) continue;
+
+        /* Fill any sparse gap with dm-zero */
+        if (lsec > expected_sec) {
+            struct dm_target_spec *zs = (struct dm_target_spec *)cur;
+            zs->sector_start = expected_sec;
+            zs->length = lsec - expected_sec;
+            snprintf(zs->target_type, sizeof(zs->target_type), "zero");
+            size_t step = (sizeof(*zs) + 7) & ~7ULL;
+            zs->next = (uint32_t)step;
+            cur += step;
+            tcount++;
+            expected_sec = lsec;
+        }
+
+        struct dm_target_spec *ts = (struct dm_target_spec *)cur;
+        ts->sector_start = lsec;
+        ts->length = nsec;
+        snprintf(ts->target_type, sizeof(ts->target_type), "linear");
+        char *params = (char *)(cur + sizeof(*ts));
+        int plen = snprintf(params, 64, "%u:%u %llu", blk_maj, blk_min, (unsigned long long)psec);
+        size_t step = (sizeof(*ts) + (size_t)plen + 1 + 7) & ~7ULL;
+        ts->next = (uint32_t)step;
+        cur += step;
+        tcount++;
+        expected_sec = lsec + nsec;
+    }
+    if (expected_sec < total_sectors) {
+        struct dm_target_spec *zs = (struct dm_target_spec *)cur;
+        zs->sector_start = expected_sec;
+        zs->length = total_sectors - expected_sec;
+        snprintf(zs->target_type, sizeof(zs->target_type), "zero");
+        size_t step = (sizeof(*zs) + 7) & ~7ULL;
+        zs->next = (uint32_t)step;
+        cur += step;
+        tcount++;
+    }
+    tdmi->target_count = tcount;
+
+    if (ioctl(dm_fd, DM_TABLE_LOAD, tdmi) < 0) {
+        klog("DM_TABLE_LOAD(%s, %u targets) failed: %s", dm_name, tcount, strerror(errno));
+        free(tbuf);
+        close(dm_fd);
+        free(exts);
+        return -1;
+    }
+    free(tbuf);
+
+    /* 3. DM_DEV_SUSPEND with flags=0 (resumes/activates loaded table) */
+    memset(&dmi, 0, sizeof(dmi));
+    dmi.version[0] = DM_VERSION_MAJOR;
+    dmi.version[1] = DM_VERSION_MINOR;
+    dmi.version[2] = DM_VERSION_PATCHLEVEL;
+    dmi.data_size = sizeof(dmi);
+    dmi.data_start = sizeof(dmi);
+    snprintf(dmi.name, sizeof(dmi.name), "%s", dm_name);
+    if (ioctl(dm_fd, DM_DEV_SUSPEND, &dmi) < 0) {
+        klog("DM_DEV_SUSPEND(%s) failed: %s", dm_name, strerror(errno));
+        close(dm_fd);
+        free(exts);
+        return -1;
+    }
+
+    unsigned int dm_maj = major(dmi.dev);
+    unsigned int dm_min = minor(dmi.dev);
+    char node_path[128];
+    snprintf(node_path, sizeof(node_path), "/dev/mapper/%s", dm_name);
+    unlink(node_path);
+    mknod(node_path, S_IFBLK | 0600, makedev(dm_maj, dm_min));
+
+    klog("Mapped %s -> %s (%u:%u, %llu MiB, %u extents)",
+         dm_name, img_path, dm_maj, dm_min,
+         (unsigned long long)(total_sectors / 2048ULL), tcount);
+
+    if (sectors_out) *sectors_out = total_sectors;
+    close(dm_fd);
+    free(exts);
+    return 0;
+}
+
+static const char *detect_fs_type(const char *img_path) {
+    int fd = open(img_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return "ext4";
+    uint8_t buf[2048];
+    ssize_t n = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (n >= 1028) {
+        uint32_t erofs_magic;
+        memcpy(&erofs_magic, buf + 1024, 4);
+        if (erofs_magic == 0xE0F5E1E2U) return "erofs";
+    }
+    return "ext4";
+}
+
+/* -------------------------------------------------------------------------
+ * Prepare Secondary ROM:
+ *   - Map system, optional product/system_ext, metadata, userdata_gsi via dm-linear
+ *   - Stamp immutable /gsi/dsu/booted + lp_names=userdata_gsi inside mb_metadata
+ *   - Rewrite /first_stage_ramdisk/fstab.mt6789 in RAM
+ * ------------------------------------------------------------------------- */
+static int prepare_secondary_rom(const struct boot_entry *rom, unsigned int mb_maj, unsigned int mb_min) {
+    char p_sys[256], p_prod[256], p_sext[256], p_meta[256], p_data[256];
+    snprintf(p_sys, sizeof(p_sys), "%s/system.img", rom->dir_path);
+    snprintf(p_prod, sizeof(p_prod), "%s/product.img", rom->dir_path);
+    snprintf(p_sext, sizeof(p_sext), "%s/system_ext.img", rom->dir_path);
+    snprintf(p_meta, sizeof(p_meta), "%s/metadata.img", rom->dir_path);
+    snprintf(p_data, sizeof(p_data), "%s/userdata.img", rom->dir_path);
+
+    const char *sys_fs = detect_fs_type(p_sys);
+    int has_prod = (access(p_prod, R_OK) == 0);
+    int has_sext = (access(p_sext, R_OK) == 0);
+    const char *prod_fs = has_prod ? detect_fs_type(p_prod) : NULL;
+    const char *sext_fs = has_sext ? detect_fs_type(p_sext) : NULL;
+
+    if (dm_create_from_file("mb_system", p_sys, mb_maj, mb_min, 1, NULL) < 0) return -1;
+    if (has_prod && dm_create_from_file("mb_product", p_prod, mb_maj, mb_min, 1, NULL) < 0) return -1;
+    if (has_sext && dm_create_from_file("mb_system_ext", p_sext, mb_maj, mb_min, 1, NULL) < 0) return -1;
+    if (dm_create_from_file("mb_metadata", p_meta, mb_maj, mb_min, 0, NULL) < 0) return -1;
+    if (dm_create_from_file("userdata_gsi", p_data, mb_maj, mb_min, 0, NULL) < 0) return -1;
+
+    /* Unmount /mnt/mb now that all physical sectors are mapped directly by dm-linear! */
+    umount2(MB_MNT, MNT_DETACH);
+
+    /* Mark immutable /gsi/dsu/booted + lp_names=userdata_gsi inside mb_metadata */
+    mkdir_p(MB_META_MNT, 0755);
+    if (mount("/dev/mapper/mb_metadata", MB_META_MNT, "ext4", 0, NULL) == 0) {
+        mkdir_p(MB_META_MNT "/gsi/dsu", 0755);
+        unlink(MB_META_MNT "/gsi/dsu/install_status");
+        unlink(MB_META_MNT "/gsi/dsu/one_shot_boot");
+        write_str_file(MB_META_MNT "/gsi/dsu/lp_names", "userdata_gsi\n");
+
+        const char *booted = MB_META_MNT "/gsi/dsu/booted";
+        int bfd = open(booted, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (bfd >= 0) {
+            int flags = 0;
+            if (ioctl(bfd, FS_IOC_GETFLAGS, &flags) == 0) {
+                flags |= FS_IMMUTABLE_FL;
+                ioctl(bfd, FS_IOC_SETFLAGS, &flags);
+            }
+            close(bfd);
+        }
+        sync();
+        umount2(MB_META_MNT, 0);
+        klog("Stamped immutable /gsi/dsu/booted + userdata_gsi in mb_metadata");
+    } else {
+        klog("WARN: mount mb_metadata failed: %s", strerror(errno));
+    }
+
+    /* Rewrite /first_stage_ramdisk/fstab.mt6789 in RAM */
+    FILE *in = fopen(FSTAB_PATH, "r");
+    if (!in) {
+        klog("Cannot open %s for patching: %s", FSTAB_PATH, strerror(errno));
+        return -1;
+    }
+    char *out_buf = calloc(1, 32768);
+    size_t pos = 0;
+    pos += (size_t)snprintf(out_buf + pos, 32768 - pos,
+                            "# Patched in RAM by X6833B MultiBoot Manager for %s\n"
+                            "/dev/block/mapper/mb_system /system %s ro wait,first_stage_mount\n",
+                            rom->id, sys_fs);
+    if (has_prod) {
+        pos += (size_t)snprintf(out_buf + pos, 32768 - pos,
+                                "/dev/block/mapper/mb_product /product %s ro wait,first_stage_mount\n",
+                                prod_fs);
+    }
+    if (has_sext) {
+        pos += (size_t)snprintf(out_buf + pos, 32768 - pos,
+                                "/dev/block/mapper/mb_system_ext /system_ext %s ro wait,first_stage_mount\n",
+                                sext_fs);
+    }
+    pos += (size_t)snprintf(out_buf + pos, 32768 - pos,
+                            "/dev/block/mapper/mb_metadata /metadata ext4 noatime,nosuid,nodev wait,check,formattable,first_stage_mount\n");
+
+    char line[1024];
+    while (fgets(line, sizeof(line), in)) {
+        char src[128] = {0}, mp[128] = {0};
+        if (sscanf(line, "%127s %127s", src, mp) == 2 && src[0] != '#') {
+            if (strcmp(mp, "/system") == 0) continue;
+            if (strcmp(mp, "/metadata") == 0) continue;
+            if (has_prod && strcmp(mp, "/product") == 0) continue;
+            if (has_sext && strcmp(mp, "/system_ext") == 0) continue;
+        }
+        size_t l = strlen(line);
+        if (pos + l < 32760) {
+            memcpy(out_buf + pos, line, l);
+            pos += l;
+        }
+    }
+    fclose(in);
+
+    write_str_file(FSTAB_PATH, out_buf);
+    free(out_buf);
+    klog("Rewrote %s for secondary ROM %s (sys=%s prod=%d sext=%d)",
+         FSTAB_PATH, rom->id, sys_fs, has_prod, has_sext);
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Main PID 1 Entrypoint
+ * ------------------------------------------------------------------------- */
+int main(int argc, char **argv) {
+    (void)argc;
+
+    mkdir("/proc", 0755);
+    mkdir("/sys", 0755);
+    mkdir("/dev", 0755);
+    mount("proc", "/proc", "proc", 0, NULL);
+    mount("sysfs", "/sys", "sysfs", 0, NULL);
+    mount("devtmpfs", "/dev", "devtmpfs", 0, "mode=0755");
+
+    klog("Starting X6833B MultiBoot Manager v1.0 (pid=%d)", getpid());
+
+    load_kernel_modules();
+
+    /* Wait briefly for UFS partitions & input devices to settle */
+    char mb_dev[128] = {0};
+    unsigned int mb_maj = 0, mb_min = 0;
+    int mb_found = 0;
+    for (int i = 0; i < 40; i++) {
+        if (find_partition_by_name("multiboot", mb_dev, sizeof(mb_dev), &mb_maj, &mb_min) == 0) {
+            mb_found = 1;
+            break;
+        }
+        /* Once sdc exists without multiboot, stop waiting early after 500ms */
+        if (i >= 10 && access("/sys/class/block/sdc", F_OK) == 0) break;
+        msleep(50);
+    }
+
+    int mb_mounted = 0;
+    if (mb_found) {
+        mkdir_p(MB_MNT, 0755);
+        if (mount(mb_dev, MB_MNT, "ext4", MS_RDONLY, NULL) == 0) {
+            mb_mounted = 1;
+            klog("Mounted multiboot partition (%u:%u) at %s", mb_maj, mb_min, MB_MNT);
+        } else {
+            klog("Found multiboot (%u:%u) but mount failed: %s", mb_maj, mb_min, strerror(errno));
+        }
+    }
+
+    scan_boot_entries(mb_mounted);
+
+    int choice = 0;
+    struct drm_ctx drm;
+    if (drm_init(&drm) == 0) {
+        choice = run_menu(&drm, mb_mounted);
+        drm_close(&drm);
+    } else {
+        klog("DRM unavailable; falling through directly to Primary ROM");
+    }
+
+    if (choice < 0 || choice >= entry_count) choice = 0;
+    klog("Selected entry [%d]: %s (kind=%d)", choice, entries[choice].title, entries[choice].kind);
+
+    if (entries[choice].kind == KIND_RECOVERY) {
+        if (mb_mounted) umount2(MB_MNT, MNT_DETACH);
+        sync();
+        syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+                LINUX_REBOOT_CMD_RESTART2, "recovery");
+        msleep(1000);
+    } else if (entries[choice].kind == KIND_FASTBOOT) {
+        if (mb_mounted) umount2(MB_MNT, MNT_DETACH);
+        sync();
+        syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+                LINUX_REBOOT_CMD_RESTART2, "bootloader");
+        msleep(1000);
+    } else if (entries[choice].kind == KIND_SECONDARY && mb_mounted) {
+        if (prepare_secondary_rom(&entries[choice], mb_maj, mb_min) != 0) {
+            klog("ERROR: Secondary ROM prep failed; falling back to Primary ROM");
+            umount2(MB_MNT, MNT_DETACH);
+        }
+    } else {
+        if (mb_mounted) umount2(MB_MNT, MNT_DETACH);
+    }
+
+    if (kmsg_fd >= 0) {
+        close(kmsg_fd);
+        kmsg_fd = -1;
+    }
+
+    /* Cleanly unmount early pseudo-filesystems so Android first_stage_init sees a pristine boot state */
+    umount2("/dev", MNT_DETACH);
+    umount2("/sys", MNT_DETACH);
+    umount2("/proc", MNT_DETACH);
+
+    argv[0] = NEXT_INIT_PATH;
+    execv(NEXT_INIT_PATH, argv);
+
+    /* Last-resort emergency fallback */
+    execv("/init.real", argv);
+    return 1;
+}

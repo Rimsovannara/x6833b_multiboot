@@ -1,0 +1,37 @@
+name: Build X6833B MultiBoot Manager
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ARM64 cross-compiler and DRM headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross linux-libc-dev-arm64-cross
+
+      - name: Compile static ARM64 x6833b_bootmgr
+        run: |
+          mkdir -p out
+          aarch64-linux-gnu-gcc -O2 -Wall -Wextra -Werror -static \
+            -I/usr/aarch64-linux-gnu/include \
+            src/x6833b_bootmgr.c -o out/x6833b_bootmgr
+          aarch64-linux-gnu-strip out/x6833b_bootmgr
+          file out/x6833b_bootmgr
+          ls -lh out/x6833b_bootmgr
+
+      - name: Upload x6833b_bootmgr binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: x6833b_bootmgr-arm64
+          path: out/x6833b_bootmgr
+          retention-days: 30
