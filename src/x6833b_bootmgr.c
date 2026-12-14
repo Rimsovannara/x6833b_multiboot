@@ -201,6 +201,18 @@ static void load_kernel_modules(void) {
         fclose(df);
     }
 
+    /* Ensure MediaTek watchdog syscon-reboot-mode is always loaded for Recovery/Fastboot */
+    const char *extra_mods[] = { "reboot-mode.ko", "syscon-reboot-mode.ko" };
+    for (size_t e = 0; e < sizeof(extra_mods) / sizeof(extra_mods[0]); e++) {
+        int dup = 0;
+        for (int i = 0; i < nmods; i++) {
+            if (strcmp(mods[i], extra_mods[e]) == 0) { dup = 1; break; }
+        }
+        if (!dup && nmods < 320) {
+            snprintf(mods[nmods++], sizeof(mods[0]), "%.120s", extra_mods[e]);
+        }
+    }
+
     uint8_t done[320] = {0};
     int total_loaded = 0, passes = 0;
     for (int pass = 0; pass < 8; pass++) {
@@ -307,14 +319,11 @@ static void populate_dev_nodes(void) {
     }
 }
 
-static void write_misc_bcb(const char *command) {
-    char misc_dev[128] = {0};
+static void write_bcb_part(const char *partname, const char *command) {
+    char dev[128] = {0};
     unsigned int maj = 0, min = 0;
-    if (find_partition_by_name("misc", misc_dev, sizeof(misc_dev), &maj, &min) != 0) {
-        klog("WARN: misc partition not found for BCB command %s", command);
-        return;
-    }
-    int fd = open(misc_dev, O_RDWR | O_CLOEXEC);
+    if (find_partition_by_name(partname, dev, sizeof(dev), &maj, &min) != 0) return;
+    int fd = open(dev, O_RDWR | O_CLOEXEC);
     if (fd < 0) return;
     uint8_t bcb[2048];
     memset(bcb, 0, sizeof(bcb));
@@ -323,7 +332,12 @@ static void write_misc_bcb(const char *command) {
     (void)ignored;
     fsync(fd);
     close(fd);
-    klog("Wrote BCB '%s' to misc (%u:%u)", command, maj, min);
+    klog("Wrote BCB '%s' to %s (%u:%u)", command, partname, maj, min);
+}
+
+static void write_misc_bcb(const char *command) {
+    write_bcb_part("para", command);
+    write_bcb_part("misc", command);
 }
 
 static void flush_bootlog_to_metadata(void) {
@@ -1062,11 +1076,11 @@ static int prepare_secondary_rom(const struct boot_entry *rom, unsigned int mb_m
     struct img_map maps[5];
     memset(maps, 0, sizeof(maps));
 
-    maps[0].dm_name = "mb_system";     maps[0].readonly = 1; maps[0].present = 1;
-    maps[1].dm_name = "mb_product";    maps[1].readonly = 1;
-    maps[2].dm_name = "mb_system_ext"; maps[2].readonly = 1;
-    maps[3].dm_name = "mb_metadata";   maps[3].readonly = 0; maps[3].present = 1;
-    maps[4].dm_name = "userdata_gsi";  maps[4].readonly = 0; maps[4].present = 1;
+    maps[0].dm_name = "system_gsi";     maps[0].readonly = 1; maps[0].present = 1;
+    maps[1].dm_name = "product_gsi";    maps[1].readonly = 1;
+    maps[2].dm_name = "system_ext_gsi"; maps[2].readonly = 1;
+    maps[3].dm_name = "mb_metadata";    maps[3].readonly = 0; maps[3].present = 1;
+    maps[4].dm_name = "userdata_gsi";   maps[4].readonly = 0; maps[4].present = 1;
 
     snprintf(maps[0].img_path, sizeof(maps[0].img_path), "%s/system.img", rom->dir_path);
     snprintf(maps[1].img_path, sizeof(maps[1].img_path), "%s/product.img", rom->dir_path);
@@ -1160,14 +1174,20 @@ static int prepare_secondary_rom(const struct boot_entry *rom, unsigned int mb_m
          FSTAB_PATH, rom->id, maps[0].dm_min, maps[0].fs_type,
          maps[1].dm_min, maps[2].dm_min, maps[3].dm_min, maps[4].dm_min);
 
-    /* Mark immutable /gsi/dsu/booted + active=dsu + lp_names=userdata_gsi (no trailing newline!) */
+    /* Build exact comma-separated AOSP DSU lp_names list (no trailing newline!) */
+    char lp_names[256];
+    snprintf(lp_names, sizeof(lp_names), "system_gsi%s%s,userdata_gsi",
+             maps[1].present ? ",product_gsi" : "",
+             maps[2].present ? ",system_ext_gsi" : "");
+
+    /* Mark immutable /gsi/dsu/booted + active=dsu + lp_names so vold/init TransformFstabForDsu maps all *_gsi devices */
     mkdir_p(MB_META_MNT, 0755);
     if (mount("/dev/mapper/mb_metadata", MB_META_MNT, "ext4", 0, NULL) == 0) {
         mkdir_p(MB_META_MNT "/gsi/dsu", 0755);
         unlink(MB_META_MNT "/gsi/dsu/install_status");
         unlink(MB_META_MNT "/gsi/dsu/one_shot_boot");
         write_str_file(MB_META_MNT "/gsi/dsu/active", "dsu");
-        write_str_file(MB_META_MNT "/gsi/dsu/lp_names", "userdata_gsi");
+        write_str_file(MB_META_MNT "/gsi/dsu/lp_names", lp_names);
 
         const char *booted = MB_META_MNT "/gsi/dsu/booted";
         int bfd = open(booted, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
@@ -1179,7 +1199,7 @@ static int prepare_secondary_rom(const struct boot_entry *rom, unsigned int mb_m
             }
             close(bfd);
         }
-        klog("Stamped immutable /gsi/dsu/booted + active=dsu + lp_names=userdata_gsi");
+        klog("Stamped immutable /gsi/dsu/booted + active=dsu + lp_names=%s", lp_names);
         write_str_file(MB_META_MNT "/bootmgr.log", bootlog_buf);
         sync();
         umount2(MB_META_MNT, 0);
@@ -1199,17 +1219,29 @@ static int load_default_entry(int mb_mounted) {
         FILE *f = fopen(cfg_paths[c], "r");
         if (!f) continue;
         char want[64] = {0};
+        int found_idx = -1;
         if (fgets(want, sizeof(want), f)) {
             want[strcspn(want, "\r\n \t")] = '\0';
             for (int i = 0; i < entry_count; i++) {
                 if (strcmp(entries[i].id, want) == 0) {
-                    fclose(f);
-                    klog("Pre-selected '%s' from %s (entry %d)", want, cfg_paths[c], i);
-                    return i;
+                    found_idx = i;
+                    break;
                 }
             }
         }
         fclose(f);
+        if (c == 0) {
+            /* Consume one-shot next_boot.cfg so a failed secondary boot never loops */
+            if (mount(NULL, MB_MNT, NULL, MS_REMOUNT, NULL) == 0) {
+                unlink(MB_MNT "/next_boot.cfg");
+                sync();
+                mount(NULL, MB_MNT, NULL, MS_REMOUNT | MS_RDONLY, NULL);
+            }
+        }
+        if (found_idx >= 0) {
+            klog("Pre-selected '%s' from %s (entry %d)", want, cfg_paths[c], found_idx);
+            return found_idx;
+        }
     }
     return 0;
 }
