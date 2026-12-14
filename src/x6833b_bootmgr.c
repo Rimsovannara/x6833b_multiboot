@@ -135,15 +135,15 @@ static void write_str_file(const char *path, const char *val) {
 static int try_insmod_file(const char *rel_or_base) {
     char path[512];
     if (rel_or_base[0] == '/') {
-        snprintf(path, sizeof(path), "%s", rel_or_base);
+        snprintf(path, sizeof(path), "%.255s", rel_or_base);
     } else {
-        snprintf(path, sizeof(path), "%s/%s", MODULES_DIR, rel_or_base);
+        snprintf(path, sizeof(path), "%s/%.255s", MODULES_DIR, rel_or_base);
     }
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         const char *slash = strrchr(rel_or_base, '/');
         if (slash) {
-            snprintf(path, sizeof(path), "%s/%s", MODULES_DIR, slash + 1);
+            snprintf(path, sizeof(path), "%s/%.255s", MODULES_DIR, slash + 1);
             fd = open(path, O_RDONLY | O_CLOEXEC);
         }
         if (fd < 0) return -1;
