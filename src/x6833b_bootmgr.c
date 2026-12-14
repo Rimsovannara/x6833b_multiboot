@@ -20,11 +20,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/dm-ioctl.h>
-#include <linux/fiemap.h>
-#include <linux/fs.h>
-#include <linux/input.h>
-#include <linux/reboot.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -37,6 +32,11 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <linux/dm-ioctl.h>
+#include <linux/fiemap.h>
+#include <linux/fs.h>
+#include <linux/input.h>
+#include <linux/reboot.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -201,7 +201,7 @@ static int find_partition_by_name(const char *partname, char *dev_out, size_t de
 /* -------------------------------------------------------------------------
  * Minimal DRM/KMS Dumb Framebuffer Graphics (1080x2460 XRGB8888)
  * ------------------------------------------------------------------------- */
-struct drm_ctx {
+struct mb_drm {
     int fd;
     uint32_t conn_id;
     uint32_t crtc_id;
@@ -215,7 +215,7 @@ struct drm_ctx {
     struct drm_mode_modeinfo mode;
 };
 
-static int drm_init(struct drm_ctx *ctx) {
+static int drm_init(struct mb_drm *ctx) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->fd = -1;
 
@@ -380,7 +380,7 @@ static int drm_init(struct drm_ctx *ctx) {
     return 0;
 }
 
-static void drm_flush(struct drm_ctx *ctx) {
+static void drm_flush(struct mb_drm *ctx) {
     if (!ctx || ctx->fd < 0) return;
     struct drm_mode_fb_dirty_cmd dirty;
     memset(&dirty, 0, sizeof(dirty));
@@ -388,7 +388,7 @@ static void drm_flush(struct drm_ctx *ctx) {
     ioctl(ctx->fd, DRM_IOCTL_MODE_DIRTYFB, &dirty);
 }
 
-static void drm_close(struct drm_ctx *ctx) {
+static void drm_close(struct mb_drm *ctx) {
     if (!ctx || ctx->fd < 0) return;
     if (ctx->fb) {
         memset(ctx->fb, 0, (size_t)ctx->size);
@@ -409,7 +409,7 @@ static void drm_close(struct drm_ctx *ctx) {
     ctx->fd = -1;
 }
 
-static void fill_rect(struct drm_ctx *ctx, int x, int y, int w, int h, uint32_t col) {
+static void fill_rect(struct mb_drm *ctx, int x, int y, int w, int h, uint32_t col) {
     if (!ctx->fb) return;
     uint32_t stride = ctx->pitch / 4;
     int x0 = x < 0 ? 0 : x;
@@ -424,7 +424,7 @@ static void fill_rect(struct drm_ctx *ctx, int x, int y, int w, int h, uint32_t 
     }
 }
 
-static void draw_char(struct drm_ctx *ctx, int x, int y, char c, int scale, uint32_t col) {
+static void draw_char(struct mb_drm *ctx, int x, int y, char c, int scale, uint32_t col) {
     if (c < 0x20 || c > 0x7E) c = '?';
     const uint8_t *glyph = FONT8X8[(int)c - 0x20];
     uint32_t stride = ctx->pitch / 4;
@@ -449,7 +449,7 @@ static void draw_char(struct drm_ctx *ctx, int x, int y, char c, int scale, uint
     }
 }
 
-static void draw_text(struct drm_ctx *ctx, int x, int y, const char *s, int scale, uint32_t col) {
+static void draw_text(struct mb_drm *ctx, int x, int y, const char *s, int scale, uint32_t col) {
     int cx = x;
     while (*s) {
         draw_char(ctx, cx, y, *s, scale, col);
@@ -459,7 +459,7 @@ static void draw_text(struct drm_ctx *ctx, int x, int y, const char *s, int scal
 }
 
 /* -------------------------------------------------------------------------
- * Boot Entries (Primary + Secondary ROMs in /mnt/mb/roms/* + Recovery/Fastboot)
+ * Boot Entries (Primary + Secondary ROMs in /mnt/mb/roms/ + Recovery/Fastboot)
  * ------------------------------------------------------------------------- */
 enum entry_kind {
     KIND_PRIMARY = 0,
@@ -546,7 +546,7 @@ static void scan_boot_entries(int mb_mounted) {
     entry_count++;
 }
 
-static void render_menu(struct drm_ctx *ctx, int selected, int sec_left, int paused, int mb_mounted) {
+static void render_menu(struct mb_drm *ctx, int selected, int sec_left, int paused, int mb_mounted) {
     fill_rect(ctx, 0, 0, (int)ctx->width, (int)ctx->height, COL_BG);
 
     int pad = 56;
@@ -623,7 +623,7 @@ static int open_input_devices(struct pollfd *pfds, int max_fds) {
     return count;
 }
 
-static int run_menu(struct drm_ctx *ctx, int mb_mounted) {
+static int run_menu(struct mb_drm *ctx, int mb_mounted) {
     struct pollfd pfds[MAX_INPUT_FDS];
     int nfds = open_input_devices(pfds, MAX_INPUT_FDS);
     int selected = 0;
@@ -1035,7 +1035,7 @@ int main(int argc, char **argv) {
     scan_boot_entries(mb_mounted);
 
     int choice = 0;
-    struct drm_ctx drm;
+    struct mb_drm drm;
     if (drm_init(&drm) == 0) {
         choice = run_menu(&drm, mb_mounted);
         drm_close(&drm);
