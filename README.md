@@ -17,6 +17,8 @@ Boot **2 or more full Android ROMs** (AOSP 15/16/17, HyperOS 3/4, OxygenOS 15, G
 
 ## Key Features
 
+- **Touchscreen + Hardware Button Controls (`v1.1`):** Tap any ROM card to select (pauses countdown) and double-tap or tap **TAP TO BOOT SELECTED** — or use Volume Up/Down + Power!
+- **PC-Free Secondary ROM Flasher (`v1.1`):** Copy any `X6833B` ROM ZIP into `/sdcard/MultiBoot_Install/` and flash `X6833B-MultiBoot-v1.1-ROM-Installer.zip` inside OrangeFox — zero ADB commands needed!
 - **100% Slot A & Slot B Compatible:** Universal installer auto-detects `boot_a` or `boot_b` and preserves `slotselect` on `vendor` / `vendor_dlkm` / `odm_dlkm`.
 - **Rooted & Unrooted Compatible:** Automatically chains cleanly with **KernelSU / KernelSU-Next** (`/init -> /init.real -> /init.android`) or **Stock non-rooted** `boot.img` (`/init -> /init.android`).
 - **Native Hardware Speed (`FIEMAP` + `dm-linear`):** Maps secondary ROM images directly to physical UFS sectors — no slow loop-device overhead.
@@ -28,11 +30,11 @@ Boot **2 or more full Android ROMs** (AOSP 15/16/17, HyperOS 3/4, OxygenOS 15, G
 
 ## Boot Menu Controls
 
-| Button | Action |
+| Input | Action |
 | :--- | :--- |
-| **Volume Up / Down** | Move selection (pauses 7s auto-boot timer) |
-| **Power** | Boot highlighted entry immediately |
-| *(No press for 7s)* | Auto-boots **Primary ROM** (or `default.cfg` if set) |
+| **Tap ROM Card** or **Vol+ / Vol-** | Select ROM (pauses 7s auto-boot timer) |
+| **Tap `TAP TO BOOT SELECTED`**, **Double-Tap Card**, or **Power** | Boot highlighted entry immediately |
+| *(No input for 7s)* | Auto-boots **Primary ROM** (or `default.cfg` if set) |
 
 ---
 
@@ -40,8 +42,9 @@ Boot **2 or more full Android ROMs** (AOSP 15/16/17, HyperOS 3/4, OxygenOS 15, G
 
 ### 1. Download
 Get the latest files from [**GitHub Releases**](https://github.com/Rimsovannara/x6833b_multiboot/releases/latest):
-- **`X6833B-MultiBoot-v1.0-Installer.zip`** — Flash in OrangeFox / TWRP Recovery
-- **`X6833B-MultiBoot-v1.0-Uninstaller.zip`** — Cleanly removes MultiBoot anytime
+- **`X6833B-MultiBoot-v1.1-Installer.zip`** — Flash in OrangeFox / TWRP Recovery to install/upgrade the boot menu
+- **`X6833B-MultiBoot-v1.1-ROM-Installer.zip`** — PC-free flasher to install any ROM ZIP in `/sdcard/MultiBoot_Install/` as ROM 2/3
+- **`X6833B-MultiBoot-v1.1-Uninstaller.zip`** — Cleanly removes MultiBoot anytime
 
 ### 2. Install MultiBoot Menu
 1. Boot into **OrangeFox Recovery** (or TWRP).
@@ -60,18 +63,13 @@ Get the latest files from [**GitHub Releases**](https://github.com/Rimsovannara/
    mke2fs -t ext4 -F -b 4096 -L multiboot /dev/block/by-name/multiboot
    ```
 
-### 4. Add Secondary ROMs (ROM 2, ROM 3, ...)
-In OrangeFox Recovery, run the included helper script [`scripts/mb_install.sh`](scripts/mb_install.sh) on any `X6833B` ROM ZIP (HyperOS 4, OxygenOS 15, HyperOS 3, or AOSP 15–17):
-```sh
-sh /sdcard/X6833B_MultiBoot_Backup/mb_install.sh \
-  hyperos4_global \
-  "HyperOS 4 Global (A17)" \
-  "OS4.0.1.0.XFOMIXM (Android 17)" \
-  /sdcard/HyperOS4_Global.zip \
-  24
-```
-- The last number (`24`) is the isolated `userdata.img` size in **GiB** (recommended: `24` GiB for HyperOS/OxygenOS, `16` GiB for AOSP).
-- Reboot → press **Vol-** to highlight your new ROM → press **Power**!
+### 4. Add Secondary ROMs (ROM 2, ROM 3, ...) — Zero PC Needed!
+1. Put any `X6833B` ROM ZIP (HyperOS 4, OxygenOS 15, HyperOS 3, or AOSP 15–17) into **`/sdcard/MultiBoot_Install/`**.
+2. Boot into **OrangeFox Recovery** and flash **`X6833B-MultiBoot-v1.1-ROM-Installer.zip`**.
+   - Automatically extracts `system.img`, `product.img`, `system_ext.img`, creates isolated `metadata.img` + `16–32 GiB` `userdata.img`, and registers the ROM in the MultiBoot menu!
+3. Reboot → **Tap your new ROM** in the X6833B MultiBoot screen!
+
+*(Power users can also run `sh /sdcard/X6833B_MultiBoot_Backup/mb_install.sh <id> "<Name>" "<Subtitle>" <rom.zip> <userdata_gb>` over ADB.)*
 
 ### 5. Uninstall Anytime
 Boot into OrangeFox Recovery and flash **`X6833B-MultiBoot-v1.0-Uninstaller.zip`**. Your original KernelSU or Stock `boot` image is restored cleanly in 5 seconds.

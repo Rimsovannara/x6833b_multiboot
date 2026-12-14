@@ -1,0 +1,108 @@
+#!/sbin/sh
+# X6833B MultiBoot Manager v1.1 — PC-Free Recovery Secondary ROM Flasher
+# Put ANY X6833B ROM ZIP into /sdcard/MultiBoot_Install/ and flash this ZIP in OrangeFox!
+
+OUTFD="$2"
+
+ui_print() {
+    echo "ui_print $1" > "/proc/self/fd/${OUTFD}"
+    echo "ui_print" > "/proc/self/fd/${OUTFD}"
+}
+
+abort() {
+    ui_print " "
+    ui_print "[!] ERROR: $1"
+    exit 1
+}
+
+ui_print "============================================"
+ui_print "  X6833B MultiBoot Secondary ROM Installer  "
+ui_print "  Zero-PC Flasher for /multiboot/roms/      "
+ui_print "============================================"
+ui_print " "
+
+MB_DEV="/dev/block/by-name/multiboot"
+[ -e "$MB_DEV" ] || abort "Partition 'multiboot' not found! Create it first using gpt_multiboot.py."
+
+mkdir -p /mnt/mb
+mount | grep -q " /mnt/mb " || mount -t ext4 "$MB_DEV" /mnt/mb || abort "Failed to mount $MB_DEV"
+
+# Locate newest ROM ZIP in /sdcard/MultiBoot_Install/
+SRC_DIR="/sdcard/MultiBoot_Install"
+ROM_ZIP=""
+if [ -d "$SRC_DIR" ]; then
+    ROM_ZIP="$(ls -t "${SRC_DIR}"/*.zip 2>/dev/null | head -n 1 || true)"
+fi
+if [ -z "$ROM_ZIP" ] || [ ! -f "$ROM_ZIP" ]; then
+    abort "No ROM ZIP found in /sdcard/MultiBoot_Install/! Copy your ROM ZIP there first."
+fi
+
+BASE="$(basename "$ROM_ZIP" .zip)"
+# Build clean lowercase slot_id (alphanumeric + underscore, max 32 chars)
+SLOT_ID="$(echo "$BASE" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '_' | sed 's/__*/_/g; s/^_//; s/_$//' | cut -c1-32)"
+[ -n "$SLOT_ID" ] || SLOT_ID="secondary_rom"
+
+# Friendly display name (trimmed to 48 chars)
+ROM_NAME="$(echo "$BASE" | tr '_-' '  ' | cut -c1-48)"
+ROM_DIR="/mnt/mb/roms/${SLOT_ID}"
+
+ui_print "- Source ZIP : $BASE.zip"
+ui_print "- Slot ID    : $SLOT_ID"
+ui_print "- Display    : $ROM_NAME"
+
+# Check available space on /mnt/mb (in MiB)
+AVAIL_MB="$(df -m /mnt/mb | tail -n 1 | awk '{print $4}')"
+ui_print "- Free space : ${AVAIL_MB} MiB on /multiboot"
+
+DATA_GB=24
+if [ "$AVAIL_MB" -ge 42000 ]; then
+    DATA_GB=32
+elif [ "$AVAIL_MB" -ge 32000 ]; then
+    DATA_GB=24
+elif [ "$AVAIL_MB" -ge 24000 ]; then
+    DATA_GB=16
+else
+    abort "Not enough free space on /multiboot (${AVAIL_MB} MiB free; need >= 24000 MiB)."
+fi
+ui_print "- Userdata   : ${DATA_GB} GiB isolated (f2fs + FBEv2)"
+ui_print " "
+
+rm -rf "$ROM_DIR"
+mkdir -p "$ROM_DIR"
+
+FOUND_SYS=0
+for part in system product system_ext; do
+    if unzip -l "$ROM_ZIP" "images/${part}.img.gz" >/dev/null 2>&1; then
+        ui_print "- Extracting ${part}.img (please wait)..."
+        unzip -p "$ROM_ZIP" "images/${part}.img.gz" | gzip -dc > "${ROM_DIR}/${part}.img" \
+            || abort "Failed extracting images/${part}.img.gz"
+        [ "$part" = "system" ] && FOUND_SYS=1
+    elif unzip -l "$ROM_ZIP" "${part}.img" >/dev/null 2>&1; then
+        ui_print "- Extracting ${part}.img (please wait)..."
+        unzip -p "$ROM_ZIP" "${part}.img" > "${ROM_DIR}/${part}.img" \
+            || abort "Failed extracting ${part}.img"
+        [ "$part" = "system" ] && FOUND_SYS=1
+    fi
+done
+[ "$FOUND_SYS" -eq 1 ] || abort "No system.img found inside $BASE.zip!"
+
+ui_print "- Creating 32 MiB isolated metadata.img..."
+dd if=/dev/zero of="${ROM_DIR}/metadata.img" bs=1M count=32 2>/dev/null || abort "metadata.img write failed"
+mke2fs -t ext4 -F -E nodiscard -b 4096 "${ROM_DIR}/metadata.img" >/dev/null 2>&1 || abort "mke2fs metadata.img failed"
+
+ui_print "- Preallocating ${DATA_GB} GiB contiguous userdata.img (~1 min)..."
+dd if=/dev/zero of="${ROM_DIR}/userdata.img" bs=16M count=$((DATA_GB * 64)) 2>/dev/null \
+    || abort "userdata.img write failed"
+
+cat > "${ROM_DIR}/rom.cfg" <<EOF
+NAME=${ROM_NAME}
+SUBTITLE=Secondary ROM (${DATA_GB} GiB isolated)
+EOF
+
+sync
+ui_print " "
+ui_print "============================================"
+ui_print "  Installed: $ROM_NAME"
+ui_print "  Reboot -> Tap it in X6833B MultiBoot!     "
+ui_print "============================================"
+exit 0

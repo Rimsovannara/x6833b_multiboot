@@ -699,64 +699,82 @@ static void scan_boot_entries(int mb_mounted) {
     entry_count++;
 }
 
+#define MENU_PAD     56
+#define MENU_LIST_Y  340
+#define MENU_ROW_H   156
+#define MENU_ROW_GAP 22
+#define FOOTER_H     300
+#define BOOT_BTN_H   96
+
 static void render_menu(struct mb_drm *ctx, int selected, int sec_left, int paused, int mb_mounted) {
     fill_rect(ctx, 0, 0, (int)ctx->width, (int)ctx->height, COL_BG);
 
-    int pad = 56;
+    int pad = MENU_PAD;
     int card_w = (int)ctx->width - pad * 2;
 
     /* Header banner */
     fill_rect(ctx, 0, 0, (int)ctx->width, 280, COL_CARD);
     fill_rect(ctx, 0, 276, (int)ctx->width, 4, COL_ACCENT);
     draw_text(ctx, pad, 110, "X6833B MULTIBOOT", 5, COL_TEXT);
-    draw_text(ctx, pad, 178, "Infinix Note 30 (MT6789)  v1.0", 3, COL_MUTED);
+    draw_text(ctx, pad, 178, "Infinix Note 30 (MT6789)  v1.1", 3, COL_MUTED);
     draw_text(ctx, pad, 224, mb_mounted ? "Storage: /multiboot READY" : "Storage: Primary only (no multiboot part)", 2, mb_mounted ? COL_GREEN : COL_ORANGE);
 
     /* ROM cards */
-    int y = 340;
-    int row_h = 156;
-    int gap = 22;
+    int y = MENU_LIST_Y;
     for (int i = 0; i < entry_count; i++) {
         int is_sel = (i == selected);
         uint32_t bg = is_sel ? COL_SEL_BG : COL_CARD;
         uint32_t brd = is_sel ? COL_ACCENT : COL_BORDER;
 
-        fill_rect(ctx, pad - 4, y - 4, card_w + 8, row_h + 8, brd);
-        fill_rect(ctx, pad, y, card_w, row_h, bg);
+        fill_rect(ctx, pad - 4, y - 4, card_w + 8, MENU_ROW_H + 8, brd);
+        fill_rect(ctx, pad, y, card_w, MENU_ROW_H, bg);
         if (is_sel) {
-            fill_rect(ctx, pad, y, 14, row_h, COL_ACCENT);
+            fill_rect(ctx, pad, y, 14, MENU_ROW_H, COL_ACCENT);
         }
 
         char line1[80];
         snprintf(line1, sizeof(line1), "%s %s", is_sel ? ">" : " ", entries[i].title);
         draw_text(ctx, pad + 28, y + 34, line1, 3, COL_TEXT);
         draw_text(ctx, pad + 76, y + 92, entries[i].subtitle, 2, COL_MUTED);
-        y += row_h + gap;
+        y += MENU_ROW_H + MENU_ROW_GAP;
     }
 
-    /* Footer controls + countdown */
-    int fy = (int)ctx->height - 250;
-    fill_rect(ctx, 0, fy, (int)ctx->width, 250, COL_CARD);
+    /* Footer controls + tappable BOOT NOW button + countdown */
+    int fy = (int)ctx->height - FOOTER_H;
+    fill_rect(ctx, 0, fy, (int)ctx->width, FOOTER_H, COL_CARD);
     fill_rect(ctx, 0, fy, (int)ctx->width, 3, COL_BORDER);
-    draw_text(ctx, pad, fy + 44, "VOL+ / VOL- : Select ROM", 3, COL_TEXT);
-    draw_text(ctx, pad, fy + 96, "POWER       : Boot Selected", 3, COL_TEXT);
+
+    int btn_y = fy + 28;
+    fill_rect(ctx, pad, btn_y, card_w, BOOT_BTN_H, COL_GREEN);
+    draw_text(ctx, pad + 260, btn_y + 34, "TAP TO BOOT SELECTED", 3, COL_BG);
+
+    draw_text(ctx, pad, fy + 152, "VOL+/VOL- or TAP : Select  |  POWER/2xTAP : Boot", 2, COL_MUTED);
 
     char timer_str[64];
     if (paused) {
-        snprintf(timer_str, sizeof(timer_str), "Timer paused - press POWER to boot");
-        draw_text(ctx, pad, fy + 166, timer_str, 2, COL_ORANGE);
+        snprintf(timer_str, sizeof(timer_str), "Timer paused - tap BOOT or press POWER");
+        draw_text(ctx, pad, fy + 206, timer_str, 2, COL_ORANGE);
     } else {
         snprintf(timer_str, sizeof(timer_str), "Auto-booting in %d s...", sec_left);
-        draw_text(ctx, pad, fy + 166, timer_str, 3, COL_GREEN);
+        draw_text(ctx, pad, fy + 206, timer_str, 3, COL_GREEN);
     }
 
     drm_flush(ctx);
 }
 
 /* -------------------------------------------------------------------------
- * Input event polling (Volume Up / Volume Down / Power)
+ * Input event polling (Volume Up / Volume Down / Power + mtk-tpd Touch)
  * ------------------------------------------------------------------------- */
-static int open_input_devices(struct pollfd *pfds, int max_fds) {
+struct input_dev_info {
+    int is_touch;
+    int min_x, max_x;
+    int min_y, max_y;
+    int cur_x, cur_y;
+    int touching;
+    int moved_valid;
+};
+
+static int open_input_devices(struct pollfd *pfds, struct input_dev_info *info, int max_fds) {
     int count = 0;
     DIR *d = opendir("/dev/input");
     if (!d) return 0;
@@ -767,6 +785,19 @@ static int open_input_devices(struct pollfd *pfds, int max_fds) {
         snprintf(path, sizeof(path), "/dev/input/%s", de->d_name);
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd >= 0) {
+            memset(&info[count], 0, sizeof(info[count]));
+            struct input_absinfo ax, ay;
+            if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) == 0 &&
+                ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) == 0 &&
+                ax.maximum > ax.minimum && ay.maximum > ay.minimum) {
+                info[count].is_touch = 1;
+                info[count].min_x = ax.minimum;
+                info[count].max_x = ax.maximum;
+                info[count].min_y = ay.minimum;
+                info[count].max_y = ay.maximum;
+                klog("Touchscreen %s ready: X[%d..%d] Y[%d..%d]",
+                     path, ax.minimum, ax.maximum, ay.minimum, ay.maximum);
+            }
             pfds[count].fd = fd;
             pfds[count].events = POLLIN;
             count++;
@@ -778,7 +809,8 @@ static int open_input_devices(struct pollfd *pfds, int max_fds) {
 
 static int run_menu(struct mb_drm *ctx, int mb_mounted, int initial_sel) {
     struct pollfd pfds[MAX_INPUT_FDS];
-    int nfds = open_input_devices(pfds, MAX_INPUT_FDS);
+    struct input_dev_info devs[MAX_INPUT_FDS];
+    int nfds = open_input_devices(pfds, devs, MAX_INPUT_FDS);
     int selected = (initial_sel >= 0 && initial_sel < entry_count) ? initial_sel : 0;
     int paused = 0;
     uint64_t deadline = now_ms() + (uint64_t)TIMEOUT_SEC * 1000ULL;
@@ -805,18 +837,93 @@ static int run_menu(struct mb_drm *ctx, int mb_mounted, int initial_sel) {
             if (!(pfds[i].revents & POLLIN)) continue;
             struct input_event ev;
             while (read(pfds[i].fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-                if (ev.type != EV_KEY || ev.value != 1) continue;
-                if (ev.code == KEY_VOLUMEUP) {
-                    paused = 1;
-                    selected = (selected - 1 + entry_count) % entry_count;
-                    render_menu(ctx, selected, last_sec, paused, mb_mounted);
-                } else if (ev.code == KEY_VOLUMEDOWN) {
-                    paused = 1;
-                    selected = (selected + 1) % entry_count;
-                    render_menu(ctx, selected, last_sec, paused, mb_mounted);
-                } else if (ev.code == KEY_POWER) {
-                    boot_now = 1;
-                    break;
+                if (ev.type == EV_KEY && ev.value == 1) {
+                    if (ev.code == KEY_VOLUMEUP) {
+                        paused = 1;
+                        selected = (selected - 1 + entry_count) % entry_count;
+                        render_menu(ctx, selected, last_sec, paused, mb_mounted);
+                    } else if (ev.code == KEY_VOLUMEDOWN) {
+                        paused = 1;
+                        selected = (selected + 1) % entry_count;
+                        render_menu(ctx, selected, last_sec, paused, mb_mounted);
+                    } else if (ev.code == KEY_POWER) {
+                        boot_now = 1;
+                        break;
+                    } else if (ev.code == BTN_TOUCH && devs[i].is_touch) {
+                        devs[i].touching = 1;
+                    }
+                } else if (devs[i].is_touch) {
+                    if (ev.type == EV_ABS) {
+                        if (ev.code == ABS_MT_POSITION_X) {
+                            devs[i].cur_x = ev.value;
+                            devs[i].moved_valid = 1;
+                        } else if (ev.code == ABS_MT_POSITION_Y) {
+                            devs[i].cur_y = ev.value;
+                            devs[i].moved_valid = 1;
+                        } else if (ev.code == ABS_MT_TRACKING_ID) {
+                            if (ev.value >= 0) {
+                                devs[i].touching = 1;
+                            } else if (devs[i].touching && devs[i].moved_valid) {
+                                devs[i].touching = 0;
+                                int px = (int)(((int64_t)(devs[i].cur_x - devs[i].min_x) * (int64_t)ctx->width) /
+                                               (devs[i].max_x - devs[i].min_x));
+                                int py = (int)(((int64_t)(devs[i].cur_y - devs[i].min_y) * (int64_t)ctx->height) /
+                                               (devs[i].max_y - devs[i].min_y));
+                                int fy = (int)ctx->height - FOOTER_H;
+                                if (px >= MENU_PAD && px <= (int)ctx->width - MENU_PAD) {
+                                    if (py >= fy + 20 && py <= fy + 28 + BOOT_BTN_H + 16) {
+                                        boot_now = 1;
+                                        break;
+                                    }
+                                    for (int r = 0; r < entry_count; r++) {
+                                        int ry = MENU_LIST_Y + r * (MENU_ROW_H + MENU_ROW_GAP);
+                                        if (py >= ry && py <= ry + MENU_ROW_H) {
+                                            if (r == selected && paused) {
+                                                boot_now = 1;
+                                            } else {
+                                                paused = 1;
+                                                selected = r;
+                                                render_menu(ctx, selected, last_sec, paused, mb_mounted);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                devs[i].moved_valid = 0;
+                                if (boot_now) break;
+                            }
+                        }
+                    } else if (ev.type == EV_KEY && ev.code == BTN_TOUCH && ev.value == 0) {
+                        if (devs[i].touching && devs[i].moved_valid) {
+                            devs[i].touching = 0;
+                            int px = (int)(((int64_t)(devs[i].cur_x - devs[i].min_x) * (int64_t)ctx->width) /
+                                           (devs[i].max_x - devs[i].min_x));
+                            int py = (int)(((int64_t)(devs[i].cur_y - devs[i].min_y) * (int64_t)ctx->height) /
+                                           (devs[i].max_y - devs[i].min_y));
+                            int fy = (int)ctx->height - FOOTER_H;
+                            if (px >= MENU_PAD && px <= (int)ctx->width - MENU_PAD) {
+                                if (py >= fy + 20 && py <= fy + 28 + BOOT_BTN_H + 16) {
+                                    boot_now = 1;
+                                    break;
+                                }
+                                for (int r = 0; r < entry_count; r++) {
+                                    int ry = MENU_LIST_Y + r * (MENU_ROW_H + MENU_ROW_GAP);
+                                    if (py >= ry && py <= ry + MENU_ROW_H) {
+                                        if (r == selected && paused) {
+                                            boot_now = 1;
+                                        } else {
+                                            paused = 1;
+                                            selected = r;
+                                            render_menu(ctx, selected, last_sec, paused, mb_mounted);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            devs[i].moved_valid = 0;
+                            if (boot_now) break;
+                        }
+                    }
                 }
             }
             if (boot_now) break;

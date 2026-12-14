@@ -49,13 +49,15 @@ jobs:
           # Normalize LF line endings on shell scripts
           sed -i 's/\r$//' installer/install/META-INF/com/google/android/update-binary
           sed -i 's/\r$//' installer/uninstall/META-INF/com/google/android/update-binary
+          sed -i 's/\r$//' installer/rom_flasher/META-INF/com/google/android/update-binary
           sed -i 's/\r$//' scripts/mb_install.sh
           chmod 0755 installer/install/META-INF/com/google/android/update-binary
           chmod 0755 installer/uninstall/META-INF/com/google/android/update-binary
+          chmod 0755 installer/rom_flasher/META-INF/com/google/android/update-binary
           chmod 0755 scripts/mb_install.sh
 
           # Build Installer ZIP
-          rm -rf stage_install stage_uninstall
+          rm -rf stage_install stage_uninstall stage_rom_flasher
           mkdir -p stage_install/bin stage_install/scripts
           cp -r installer/install/META-INF stage_install/
           cp out/x6833b_bootmgr stage_install/bin/
@@ -66,6 +68,11 @@ jobs:
           mkdir -p stage_uninstall
           cp -r installer/uninstall/META-INF stage_uninstall/
           (cd stage_uninstall && zip -r9 "../out/X6833B-MultiBoot-${VER}-Uninstaller.zip" .)
+
+          # Build PC-Free Secondary ROM Flasher ZIP
+          mkdir -p stage_rom_flasher
+          cp -r installer/rom_flasher/META-INF stage_rom_flasher/
+          (cd stage_rom_flasher && zip -r9 "../out/X6833B-MultiBoot-${VER}-ROM-Installer.zip" .)
 
           ls -lh out/
 
