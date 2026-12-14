@@ -53,7 +53,7 @@
 #define MB_META_MNT "/mnt/mb_meta"
 #define MAX_ROMS 16
 #define MAX_INPUT_FDS 16
-#define TIMEOUT_SEC 5
+#define TIMEOUT_SEC 7
 
 /* Colors (0x00RRGGBB) */
 #define COL_BG        0x0D1117
@@ -902,12 +902,12 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
         return -1;
     }
 
-    /* 1. DM_DEV_CREATE */
+    /* 1. DM_DEV_CREATE (use DM ABI 4.0.0 so 5.15 headers work on Linux 5.10 kernel) */
     struct dm_ioctl dmi;
     memset(&dmi, 0, sizeof(dmi));
-    dmi.version[0] = DM_VERSION_MAJOR;
-    dmi.version[1] = DM_VERSION_MINOR;
-    dmi.version[2] = DM_VERSION_PATCHLEVEL;
+    dmi.version[0] = 4;
+    dmi.version[1] = 0;
+    dmi.version[2] = 0;
     dmi.data_size = sizeof(dmi);
     dmi.data_start = sizeof(dmi);
     snprintf(dmi.name, sizeof(dmi.name), "%s", dm_name);
@@ -918,19 +918,20 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
         return -1;
     }
 
-    /* 2. Build DM_TABLE_LOAD buffer */
-    size_t tbl_cap = sizeof(struct dm_ioctl) + ext_cnt * (sizeof(struct dm_target_spec) + 64) + 4096;
+    /* 2. Build DM_TABLE_LOAD buffer (ts->next is offset from data_start, NOT relative!) */
+    size_t tbl_cap = sizeof(struct dm_ioctl) + (ext_cnt + 2) * (sizeof(struct dm_target_spec) + 64) + 4096;
     uint8_t *tbuf = calloc(1, tbl_cap);
     struct dm_ioctl *tdmi = (struct dm_ioctl *)tbuf;
-    tdmi->version[0] = DM_VERSION_MAJOR;
-    tdmi->version[1] = DM_VERSION_MINOR;
-    tdmi->version[2] = DM_VERSION_PATCHLEVEL;
+    tdmi->version[0] = 4;
+    tdmi->version[1] = 0;
+    tdmi->version[2] = 0;
     tdmi->data_size = (uint32_t)tbl_cap;
     tdmi->data_start = sizeof(struct dm_ioctl);
     tdmi->flags = readonly ? DM_READONLY_FLAG : 0;
     snprintf(tdmi->name, sizeof(tdmi->name), "%s", dm_name);
 
-    uint8_t *cur = tbuf + tdmi->data_start;
+    uint8_t *base = tbuf + tdmi->data_start;
+    uint8_t *cur = base;
     uint32_t tcount = 0;
     uint64_t expected_sec = 0;
     for (size_t i = 0; i < ext_cnt; i++) {
@@ -945,9 +946,9 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
             zs->sector_start = expected_sec;
             zs->length = lsec - expected_sec;
             snprintf(zs->target_type, sizeof(zs->target_type), "zero");
-            size_t step = (sizeof(*zs) + 7) & ~7ULL;
-            zs->next = (uint32_t)step;
+            size_t step = (sizeof(*zs) + 1 + 7) & ~7ULL;
             cur += step;
+            zs->next = (uint32_t)(cur - base);
             tcount++;
             expected_sec = lsec;
         }
@@ -959,8 +960,8 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
         char *params = (char *)(cur + sizeof(*ts));
         int plen = snprintf(params, 64, "%u:%u %llu", blk_maj, blk_min, (unsigned long long)psec);
         size_t step = (sizeof(*ts) + (size_t)plen + 1 + 7) & ~7ULL;
-        ts->next = (uint32_t)step;
         cur += step;
+        ts->next = (uint32_t)(cur - base);
         tcount++;
         expected_sec = lsec + nsec;
     }
@@ -969,9 +970,9 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
         zs->sector_start = expected_sec;
         zs->length = total_sectors - expected_sec;
         snprintf(zs->target_type, sizeof(zs->target_type), "zero");
-        size_t step = (sizeof(*zs) + 7) & ~7ULL;
-        zs->next = (uint32_t)step;
+        size_t step = (sizeof(*zs) + 1 + 7) & ~7ULL;
         cur += step;
+        zs->next = (uint32_t)(cur - base);
         tcount++;
     }
     tdmi->target_count = tcount;
@@ -987,9 +988,9 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
 
     /* 3. DM_DEV_SUSPEND with flags=0 (resumes/activates loaded table) */
     memset(&dmi, 0, sizeof(dmi));
-    dmi.version[0] = DM_VERSION_MAJOR;
-    dmi.version[1] = DM_VERSION_MINOR;
-    dmi.version[2] = DM_VERSION_PATCHLEVEL;
+    dmi.version[0] = 4;
+    dmi.version[1] = 0;
+    dmi.version[2] = 0;
     dmi.data_size = sizeof(dmi);
     dmi.data_start = sizeof(dmi);
     snprintf(dmi.name, sizeof(dmi.name), "%s", dm_name);
@@ -1222,6 +1223,7 @@ int main(int argc, char **argv) {
         if (prepare_secondary_rom(&entries[choice], mb_maj, mb_min) != 0) {
             klog("ERROR: Secondary ROM prep failed; falling back to Primary ROM");
             umount2(MB_MNT, MNT_DETACH);
+            flush_bootlog_to_metadata();
         }
     } else {
         if (mb_mounted) umount2(MB_MNT, MNT_DETACH);
