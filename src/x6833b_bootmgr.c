@@ -821,6 +821,9 @@ static int run_menu(struct mb_drm *ctx, int mb_mounted, int initial_sel) {
 /* -------------------------------------------------------------------------
  * FS_IOC_FIEMAP + Kernel dm-linear (/dev/mapper/control)
  * Maps any .img file on /dev/block/by-name/multiboot to raw UFS sectors!
+ * IMPORTANT: All FIEMAP extents MUST be collected & closed BEFORE calling
+ * umount2(MB_MNT, 0), because dm_get_device() opens multiboot with FMODE_EXCL
+ * and fails with -EBUSY if ext4 still has it mounted.
  * ------------------------------------------------------------------------- */
 struct dm_ext {
     uint64_t logical;
@@ -828,13 +831,36 @@ struct dm_ext {
     uint64_t length;
 };
 
-static int dm_create_from_file(const char *dm_name, const char *img_path,
-                               unsigned int blk_maj, unsigned int blk_min,
-                               int readonly, uint64_t *sectors_out,
-                               unsigned int *dm_min_out) {
+struct img_map {
+    const char *dm_name;
+    char img_path[256];
+    const char *fs_type;
+    int present;
+    int readonly;
+    uint64_t total_sectors;
+    struct dm_ext *exts;
+    size_t ext_cnt;
+    unsigned int dm_min;
+};
+
+static const char *detect_fs_type(const char *img_path) {
     int fd = open(img_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return "ext4";
+    uint8_t buf[2048];
+    ssize_t n = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (n >= 1028) {
+        uint32_t erofs_magic;
+        memcpy(&erofs_magic, buf + 1024, 4);
+        if (erofs_magic == 0xE0F5E1E2U) return "erofs";
+    }
+    return "ext4";
+}
+
+static int collect_file_extents(struct img_map *m) {
+    int fd = open(m->img_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        klog("dm_create: cannot open %s: %s", img_path, strerror(errno));
+        klog("collect_extents: cannot open %s: %s", m->img_path, strerror(errno));
         return -1;
     }
     struct stat st;
@@ -843,7 +869,7 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
         return -1;
     }
     uint64_t file_size = (uint64_t)st.st_size;
-    uint64_t total_sectors = file_size / 512ULL;
+    m->total_sectors = file_size / 512ULL;
 
     struct dm_ext *exts = NULL;
     size_t ext_cnt = 0, ext_cap = 0;
@@ -858,7 +884,7 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
         fm->fm_flags = FIEMAP_FLAG_SYNC;
         fm->fm_extent_count = 128;
         if (ioctl(fd, FS_IOC_FIEMAP, fm) < 0) {
-            klog("FIEMAP failed on %s: %s", img_path, strerror(errno));
+            klog("FIEMAP failed on %s: %s", m->img_path, strerror(errno));
             free(exts);
             close(fd);
             return -1;
@@ -867,7 +893,7 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
         for (uint32_t i = 0; i < fm->fm_mapped_extents; i++) {
             struct fiemap_extent *fe = &fm->fm_extents[i];
             if (fe->fe_flags & FIEMAP_EXTENT_UNKNOWN) {
-                klog("FIEMAP unknown extent in %s", img_path);
+                klog("FIEMAP unknown extent in %s", m->img_path);
                 free(exts);
                 close(fd);
                 return -1;
@@ -886,11 +912,18 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
     close(fd);
 
     if (ext_cnt == 0) {
-        klog("No FIEMAP extents for %s (sparse file not preallocated!)", img_path);
+        klog("No FIEMAP extents for %s (sparse file not preallocated!)", m->img_path);
         free(exts);
         return -1;
     }
 
+    m->exts = exts;
+    m->ext_cnt = ext_cnt;
+    m->fs_type = detect_fs_type(m->img_path);
+    return 0;
+}
+
+static int dm_create_from_extents(struct img_map *m, unsigned int blk_maj, unsigned int blk_min) {
     mkdir_p("/dev/mapper", 0755);
     if (access("/dev/mapper/control", F_OK) != 0) {
         mknod("/dev/mapper/control", S_IFCHR | 0600, makedev(10, 236));
@@ -898,11 +931,10 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
     int dm_fd = open("/dev/mapper/control", O_RDWR | O_CLOEXEC);
     if (dm_fd < 0) {
         klog("Cannot open /dev/mapper/control: %s", strerror(errno));
-        free(exts);
         return -1;
     }
 
-    /* 1. DM_DEV_CREATE (use DM ABI 4.0.0 so 5.15 headers work on Linux 5.10 kernel) */
+    /* 1. DM_DEV_CREATE (use DM ABI 4.0.0 so newer userspace headers work on Linux 5.10) */
     struct dm_ioctl dmi;
     memset(&dmi, 0, sizeof(dmi));
     dmi.version[0] = 4;
@@ -910,16 +942,15 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
     dmi.version[2] = 0;
     dmi.data_size = sizeof(dmi);
     dmi.data_start = sizeof(dmi);
-    snprintf(dmi.name, sizeof(dmi.name), "%s", dm_name);
+    snprintf(dmi.name, sizeof(dmi.name), "%s", m->dm_name);
     if (ioctl(dm_fd, DM_DEV_CREATE, &dmi) < 0) {
-        klog("DM_DEV_CREATE(%s) failed: %s", dm_name, strerror(errno));
+        klog("DM_DEV_CREATE(%s) failed: %s", m->dm_name, strerror(errno));
         close(dm_fd);
-        free(exts);
         return -1;
     }
 
-    /* 2. Build DM_TABLE_LOAD buffer (ts->next is offset from data_start, NOT relative!) */
-    size_t tbl_cap = sizeof(struct dm_ioctl) + (ext_cnt + 2) * (sizeof(struct dm_target_spec) + 64) + 4096;
+    /* 2. Build DM_TABLE_LOAD buffer (drivers/md/dm-ioctl.c next_target: ts->next is RELATIVE to current ts!) */
+    size_t tbl_cap = sizeof(struct dm_ioctl) + (m->ext_cnt + 2) * (sizeof(struct dm_target_spec) + 64) + 4096;
     uint8_t *tbuf = calloc(1, tbl_cap);
     struct dm_ioctl *tdmi = (struct dm_ioctl *)tbuf;
     tdmi->version[0] = 4;
@@ -927,17 +958,17 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
     tdmi->version[2] = 0;
     tdmi->data_size = (uint32_t)tbl_cap;
     tdmi->data_start = sizeof(struct dm_ioctl);
-    tdmi->flags = readonly ? DM_READONLY_FLAG : 0;
-    snprintf(tdmi->name, sizeof(tdmi->name), "%s", dm_name);
+    tdmi->flags = m->readonly ? DM_READONLY_FLAG : 0;
+    snprintf(tdmi->name, sizeof(tdmi->name), "%s", m->dm_name);
 
-    uint8_t *base = tbuf + tdmi->data_start;
-    uint8_t *cur = base;
+    uint8_t *cur = tbuf + tdmi->data_start;
+    struct dm_target_spec *last_spec = NULL;
     uint32_t tcount = 0;
     uint64_t expected_sec = 0;
-    for (size_t i = 0; i < ext_cnt; i++) {
-        uint64_t lsec = exts[i].logical / 512ULL;
-        uint64_t psec = exts[i].physical / 512ULL;
-        uint64_t nsec = exts[i].length / 512ULL;
+    for (size_t i = 0; i < m->ext_cnt; i++) {
+        uint64_t lsec = m->exts[i].logical / 512ULL;
+        uint64_t psec = m->exts[i].physical / 512ULL;
+        uint64_t nsec = m->exts[i].length / 512ULL;
         if (nsec == 0) continue;
 
         /* Fill any sparse gap with dm-zero */
@@ -947,8 +978,9 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
             zs->length = lsec - expected_sec;
             snprintf(zs->target_type, sizeof(zs->target_type), "zero");
             size_t step = (sizeof(*zs) + 1 + 7) & ~7ULL;
+            zs->next = (uint32_t)step;
             cur += step;
-            zs->next = (uint32_t)(cur - base);
+            last_spec = zs;
             tcount++;
             expected_sec = lsec;
         }
@@ -960,28 +992,30 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
         char *params = (char *)(cur + sizeof(*ts));
         int plen = snprintf(params, 64, "%u:%u %llu", blk_maj, blk_min, (unsigned long long)psec);
         size_t step = (sizeof(*ts) + (size_t)plen + 1 + 7) & ~7ULL;
+        ts->next = (uint32_t)step;
         cur += step;
-        ts->next = (uint32_t)(cur - base);
+        last_spec = ts;
         tcount++;
         expected_sec = lsec + nsec;
     }
-    if (expected_sec < total_sectors) {
+    if (expected_sec < m->total_sectors) {
         struct dm_target_spec *zs = (struct dm_target_spec *)cur;
         zs->sector_start = expected_sec;
-        zs->length = total_sectors - expected_sec;
+        zs->length = m->total_sectors - expected_sec;
         snprintf(zs->target_type, sizeof(zs->target_type), "zero");
         size_t step = (sizeof(*zs) + 1 + 7) & ~7ULL;
+        zs->next = (uint32_t)step;
         cur += step;
-        zs->next = (uint32_t)(cur - base);
+        last_spec = zs;
         tcount++;
     }
+    if (last_spec) last_spec->next = 0;
     tdmi->target_count = tcount;
 
     if (ioctl(dm_fd, DM_TABLE_LOAD, tdmi) < 0) {
-        klog("DM_TABLE_LOAD(%s, %u targets) failed: %s", dm_name, tcount, strerror(errno));
+        klog("DM_TABLE_LOAD(%s, %u targets) failed: %s", m->dm_name, tcount, strerror(errno));
         free(tbuf);
         close(dm_fd);
-        free(exts);
         return -1;
     }
     free(tbuf);
@@ -993,101 +1027,115 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
     dmi.version[2] = 0;
     dmi.data_size = sizeof(dmi);
     dmi.data_start = sizeof(dmi);
-    snprintf(dmi.name, sizeof(dmi.name), "%s", dm_name);
+    snprintf(dmi.name, sizeof(dmi.name), "%s", m->dm_name);
     if (ioctl(dm_fd, DM_DEV_SUSPEND, &dmi) < 0) {
-        klog("DM_DEV_SUSPEND(%s) failed: %s", dm_name, strerror(errno));
+        klog("DM_DEV_SUSPEND(%s) failed: %s", m->dm_name, strerror(errno));
         close(dm_fd);
-        free(exts);
         return -1;
     }
 
     unsigned int dm_maj = major(dmi.dev);
     unsigned int dm_min = minor(dmi.dev);
     char node_path[128];
-    snprintf(node_path, sizeof(node_path), "/dev/mapper/%s", dm_name);
+    snprintf(node_path, sizeof(node_path), "/dev/mapper/%s", m->dm_name);
     unlink(node_path);
     mknod(node_path, S_IFBLK | 0600, makedev(dm_maj, dm_min));
 
-    klog("Mapped %s -> %s (%u:%u, %llu MiB, %u extents)",
-         dm_name, img_path, dm_maj, dm_min,
-         (unsigned long long)(total_sectors / 2048ULL), tcount);
+    klog("Mapped %s -> %s (%u:%u, %llu MiB, %u targets)",
+         m->dm_name, m->img_path, dm_maj, dm_min,
+         (unsigned long long)(m->total_sectors / 2048ULL), tcount);
 
-    if (sectors_out) *sectors_out = total_sectors;
-    if (dm_min_out) *dm_min_out = dm_min;
+    m->dm_min = dm_min;
     close(dm_fd);
-    free(exts);
     return 0;
-}
-
-static const char *detect_fs_type(const char *img_path) {
-    int fd = open(img_path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return "ext4";
-    uint8_t buf[2048];
-    ssize_t n = read(fd, buf, sizeof(buf));
-    close(fd);
-    if (n >= 1028) {
-        uint32_t erofs_magic;
-        memcpy(&erofs_magic, buf + 1024, 4);
-        if (erofs_magic == 0xE0F5E1E2U) return "erofs";
-    }
-    return "ext4";
 }
 
 /* -------------------------------------------------------------------------
  * Prepare Secondary ROM:
- *   - Map system, optional product/system_ext, metadata, userdata_gsi via dm-linear
- *   - Stamp immutable /gsi/dsu/booted + lp_names=userdata_gsi inside mb_metadata
- *   - Rewrite /first_stage_ramdisk/fstab.mt6789 in RAM
+ *   1. Collect FIEMAP extents for all images while /mnt/mb is mounted RO
+ *   2. Cleanly unmount /mnt/mb (releases ext4 FMODE_EXCL lock on multiboot!)
+ *   3. Create dm-linear block devices on multiboot raw sectors
+ *   4. Rewrite /first_stage_ramdisk/fstab.mt6789 in RAM
+ *   5. Stamp immutable /gsi/dsu/booted + active=dsu + lp_names=userdata_gsi
  * ------------------------------------------------------------------------- */
 static int prepare_secondary_rom(const struct boot_entry *rom, unsigned int mb_maj, unsigned int mb_min) {
-    char p_sys[256], p_prod[256], p_sext[256], p_meta[256], p_data[256];
-    snprintf(p_sys, sizeof(p_sys), "%s/system.img", rom->dir_path);
-    snprintf(p_prod, sizeof(p_prod), "%s/product.img", rom->dir_path);
-    snprintf(p_sext, sizeof(p_sext), "%s/system_ext.img", rom->dir_path);
-    snprintf(p_meta, sizeof(p_meta), "%s/metadata.img", rom->dir_path);
-    snprintf(p_data, sizeof(p_data), "%s/userdata.img", rom->dir_path);
+    struct img_map maps[5];
+    memset(maps, 0, sizeof(maps));
 
-    const char *sys_fs = detect_fs_type(p_sys);
-    int has_prod = (access(p_prod, R_OK) == 0);
-    int has_sext = (access(p_sext, R_OK) == 0);
-    const char *prod_fs = has_prod ? detect_fs_type(p_prod) : NULL;
-    const char *sext_fs = has_sext ? detect_fs_type(p_sext) : NULL;
+    maps[0].dm_name = "mb_system";     maps[0].readonly = 1; maps[0].present = 1;
+    maps[1].dm_name = "mb_product";    maps[1].readonly = 1;
+    maps[2].dm_name = "mb_system_ext"; maps[2].readonly = 1;
+    maps[3].dm_name = "mb_metadata";   maps[3].readonly = 0; maps[3].present = 1;
+    maps[4].dm_name = "userdata_gsi";  maps[4].readonly = 0; maps[4].present = 1;
 
-    unsigned int min_sys = 0, min_prod = 0, min_sext = 0, min_meta = 0, min_data = 0;
-    if (dm_create_from_file("mb_system", p_sys, mb_maj, mb_min, 1, NULL, &min_sys) < 0) return -1;
-    if (has_prod && dm_create_from_file("mb_product", p_prod, mb_maj, mb_min, 1, NULL, &min_prod) < 0) return -1;
-    if (has_sext && dm_create_from_file("mb_system_ext", p_sext, mb_maj, mb_min, 1, NULL, &min_sext) < 0) return -1;
-    if (dm_create_from_file("mb_metadata", p_meta, mb_maj, mb_min, 0, NULL, &min_meta) < 0) return -1;
-    if (dm_create_from_file("userdata_gsi", p_data, mb_maj, mb_min, 0, NULL, &min_data) < 0) return -1;
+    snprintf(maps[0].img_path, sizeof(maps[0].img_path), "%s/system.img", rom->dir_path);
+    snprintf(maps[1].img_path, sizeof(maps[1].img_path), "%s/product.img", rom->dir_path);
+    snprintf(maps[2].img_path, sizeof(maps[2].img_path), "%s/system_ext.img", rom->dir_path);
+    snprintf(maps[3].img_path, sizeof(maps[3].img_path), "%s/metadata.img", rom->dir_path);
+    snprintf(maps[4].img_path, sizeof(maps[4].img_path), "%s/userdata.img", rom->dir_path);
 
-    /* Unmount /mnt/mb now that all physical sectors are mapped directly by dm-linear! */
-    umount2(MB_MNT, MNT_DETACH);
+    maps[1].present = (access(maps[1].img_path, R_OK) == 0);
+    maps[2].present = (access(maps[2].img_path, R_OK) == 0);
+
+    int rc = 0;
+    for (int i = 0; i < 5; i++) {
+        if (!maps[i].present) continue;
+        if (collect_file_extents(&maps[i]) < 0) {
+            rc = -1;
+            goto cleanup_exts;
+        }
+    }
+
+    /* Cleanly unmount /mnt/mb BEFORE DM_TABLE_LOAD so ext4 releases FMODE_EXCL on multiboot! */
+    int umnt_ok = 0;
+    for (int tries = 0; tries < 10; tries++) {
+        if (umount2(MB_MNT, 0) == 0) {
+            umnt_ok = 1;
+            break;
+        }
+        msleep(50);
+    }
+    if (!umnt_ok) {
+        klog("ERROR: umount2(%s, 0) failed: %s", MB_MNT, strerror(errno));
+        rc = -1;
+        goto cleanup_exts;
+    }
+    klog("Unmounted %s cleanly; creating dm-linear mappings on %u:%u", MB_MNT, mb_maj, mb_min);
+
+    for (int i = 0; i < 5; i++) {
+        if (!maps[i].present) continue;
+        if (dm_create_from_extents(&maps[i], mb_maj, mb_min) < 0) {
+            rc = -1;
+            goto cleanup_exts;
+        }
+    }
 
     /* Rewrite /first_stage_ramdisk/fstab.mt6789 in RAM using exact /dev/block/dm-N nodes */
     FILE *in = fopen(FSTAB_PATH, "r");
     if (!in) {
         klog("Cannot open %s for patching: %s", FSTAB_PATH, strerror(errno));
-        return -1;
+        rc = -1;
+        goto cleanup_exts;
     }
     char *out_buf = calloc(1, 32768);
     size_t pos = 0;
     pos += (size_t)snprintf(out_buf + pos, 32768 - pos,
                             "# Patched in RAM by X6833B MultiBoot Manager for %s\n"
                             "/dev/block/dm-%u /system %s ro wait,first_stage_mount\n",
-                            rom->id, min_sys, sys_fs);
-    if (has_prod) {
+                            rom->id, maps[0].dm_min, maps[0].fs_type);
+    if (maps[1].present) {
         pos += (size_t)snprintf(out_buf + pos, 32768 - pos,
                                 "/dev/block/dm-%u /product %s ro wait,first_stage_mount\n",
-                                min_prod, prod_fs);
+                                maps[1].dm_min, maps[1].fs_type);
     }
-    if (has_sext) {
+    if (maps[2].present) {
         pos += (size_t)snprintf(out_buf + pos, 32768 - pos,
                                 "/dev/block/dm-%u /system_ext %s ro wait,first_stage_mount\n",
-                                min_sext, sext_fs);
+                                maps[2].dm_min, maps[2].fs_type);
     }
     pos += (size_t)snprintf(out_buf + pos, 32768 - pos,
                             "/dev/block/dm-%u /metadata ext4 noatime,nosuid,nodev wait,check,formattable,first_stage_mount\n",
-                            min_meta);
+                            maps[3].dm_min);
 
     char line[1024];
     while (fgets(line, sizeof(line), in)) {
@@ -1095,8 +1143,8 @@ static int prepare_secondary_rom(const struct boot_entry *rom, unsigned int mb_m
         if (sscanf(line, "%127s %127s", src, mp) == 2 && src[0] != '#') {
             if (strcmp(mp, "/system") == 0) continue;
             if (strcmp(mp, "/metadata") == 0) continue;
-            if (has_prod && strcmp(mp, "/product") == 0) continue;
-            if (has_sext && strcmp(mp, "/system_ext") == 0) continue;
+            if (maps[1].present && strcmp(mp, "/product") == 0) continue;
+            if (maps[2].present && strcmp(mp, "/system_ext") == 0) continue;
         }
         size_t l = strlen(line);
         if (pos + l < 32760) {
@@ -1109,16 +1157,17 @@ static int prepare_secondary_rom(const struct boot_entry *rom, unsigned int mb_m
     write_str_file(FSTAB_PATH, out_buf);
     free(out_buf);
     klog("Rewrote %s for %s (dm-%u sys=%s, dm-%u prod, dm-%u sext, dm-%u meta, dm-%u userdata_gsi)",
-         FSTAB_PATH, rom->id, min_sys, sys_fs, min_prod, min_sext, min_meta, min_data);
+         FSTAB_PATH, rom->id, maps[0].dm_min, maps[0].fs_type,
+         maps[1].dm_min, maps[2].dm_min, maps[3].dm_min, maps[4].dm_min);
 
-    /* Mark immutable /gsi/dsu/booted + active=dsu + lp_names=userdata_gsi + save bootmgr.log in mb_metadata */
+    /* Mark immutable /gsi/dsu/booted + active=dsu + lp_names=userdata_gsi (no trailing newline!) */
     mkdir_p(MB_META_MNT, 0755);
     if (mount("/dev/mapper/mb_metadata", MB_META_MNT, "ext4", 0, NULL) == 0) {
         mkdir_p(MB_META_MNT "/gsi/dsu", 0755);
         unlink(MB_META_MNT "/gsi/dsu/install_status");
         unlink(MB_META_MNT "/gsi/dsu/one_shot_boot");
         write_str_file(MB_META_MNT "/gsi/dsu/active", "dsu");
-        write_str_file(MB_META_MNT "/gsi/dsu/lp_names", "userdata_gsi\n");
+        write_str_file(MB_META_MNT "/gsi/dsu/lp_names", "userdata_gsi");
 
         const char *booted = MB_META_MNT "/gsi/dsu/booted";
         int bfd = open(booted, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
@@ -1137,7 +1186,10 @@ static int prepare_secondary_rom(const struct boot_entry *rom, unsigned int mb_m
     } else {
         klog("WARN: mount mb_metadata failed: %s", strerror(errno));
     }
-    return 0;
+
+cleanup_exts:
+    for (int i = 0; i < 5; i++) free(maps[i].exts);
+    return rc;
 }
 
 static int load_default_entry(int mb_mounted) {
@@ -1246,15 +1298,12 @@ int main(int argc, char **argv) {
         if (prepare_secondary_rom(&entries[choice], mb_maj, mb_min) != 0) {
             klog("ERROR: Secondary ROM prep failed; falling back to Primary ROM");
             umount2(MB_MNT, MNT_DETACH);
-            flush_bootlog_to_metadata();
         }
     } else {
         if (mb_mounted) umount2(MB_MNT, MNT_DETACH);
     }
 
-    if (entries[choice].kind != KIND_SECONDARY) {
-        flush_bootlog_to_metadata();
-    }
+    flush_bootlog_to_metadata();
 
     if (kmsg_fd >= 0) {
         close(kmsg_fd);
