@@ -830,7 +830,8 @@ struct dm_ext {
 
 static int dm_create_from_file(const char *dm_name, const char *img_path,
                                unsigned int blk_maj, unsigned int blk_min,
-                               int readonly, uint64_t *sectors_out) {
+                               int readonly, uint64_t *sectors_out,
+                               unsigned int *dm_min_out) {
     int fd = open(img_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         klog("dm_create: cannot open %s: %s", img_path, strerror(errno));
@@ -1011,6 +1012,7 @@ static int dm_create_from_file(const char *dm_name, const char *img_path,
          (unsigned long long)(total_sectors / 2048ULL), tcount);
 
     if (sectors_out) *sectors_out = total_sectors;
+    if (dm_min_out) *dm_min_out = dm_min;
     close(dm_fd);
     free(exts);
     return 0;
@@ -1050,41 +1052,17 @@ static int prepare_secondary_rom(const struct boot_entry *rom, unsigned int mb_m
     const char *prod_fs = has_prod ? detect_fs_type(p_prod) : NULL;
     const char *sext_fs = has_sext ? detect_fs_type(p_sext) : NULL;
 
-    if (dm_create_from_file("mb_system", p_sys, mb_maj, mb_min, 1, NULL) < 0) return -1;
-    if (has_prod && dm_create_from_file("mb_product", p_prod, mb_maj, mb_min, 1, NULL) < 0) return -1;
-    if (has_sext && dm_create_from_file("mb_system_ext", p_sext, mb_maj, mb_min, 1, NULL) < 0) return -1;
-    if (dm_create_from_file("mb_metadata", p_meta, mb_maj, mb_min, 0, NULL) < 0) return -1;
-    if (dm_create_from_file("userdata_gsi", p_data, mb_maj, mb_min, 0, NULL) < 0) return -1;
+    unsigned int min_sys = 0, min_prod = 0, min_sext = 0, min_meta = 0, min_data = 0;
+    if (dm_create_from_file("mb_system", p_sys, mb_maj, mb_min, 1, NULL, &min_sys) < 0) return -1;
+    if (has_prod && dm_create_from_file("mb_product", p_prod, mb_maj, mb_min, 1, NULL, &min_prod) < 0) return -1;
+    if (has_sext && dm_create_from_file("mb_system_ext", p_sext, mb_maj, mb_min, 1, NULL, &min_sext) < 0) return -1;
+    if (dm_create_from_file("mb_metadata", p_meta, mb_maj, mb_min, 0, NULL, &min_meta) < 0) return -1;
+    if (dm_create_from_file("userdata_gsi", p_data, mb_maj, mb_min, 0, NULL, &min_data) < 0) return -1;
 
     /* Unmount /mnt/mb now that all physical sectors are mapped directly by dm-linear! */
     umount2(MB_MNT, MNT_DETACH);
 
-    /* Mark immutable /gsi/dsu/booted + lp_names=userdata_gsi inside mb_metadata */
-    mkdir_p(MB_META_MNT, 0755);
-    if (mount("/dev/mapper/mb_metadata", MB_META_MNT, "ext4", 0, NULL) == 0) {
-        mkdir_p(MB_META_MNT "/gsi/dsu", 0755);
-        unlink(MB_META_MNT "/gsi/dsu/install_status");
-        unlink(MB_META_MNT "/gsi/dsu/one_shot_boot");
-        write_str_file(MB_META_MNT "/gsi/dsu/lp_names", "userdata_gsi\n");
-
-        const char *booted = MB_META_MNT "/gsi/dsu/booted";
-        int bfd = open(booted, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        if (bfd >= 0) {
-            int flags = 0;
-            if (ioctl(bfd, FS_IOC_GETFLAGS, &flags) == 0) {
-                flags |= FS_IMMUTABLE_FL;
-                ioctl(bfd, FS_IOC_SETFLAGS, &flags);
-            }
-            close(bfd);
-        }
-        sync();
-        umount2(MB_META_MNT, 0);
-        klog("Stamped immutable /gsi/dsu/booted + userdata_gsi in mb_metadata");
-    } else {
-        klog("WARN: mount mb_metadata failed: %s", strerror(errno));
-    }
-
-    /* Rewrite /first_stage_ramdisk/fstab.mt6789 in RAM */
+    /* Rewrite /first_stage_ramdisk/fstab.mt6789 in RAM using exact /dev/block/dm-N nodes */
     FILE *in = fopen(FSTAB_PATH, "r");
     if (!in) {
         klog("Cannot open %s for patching: %s", FSTAB_PATH, strerror(errno));
@@ -1094,20 +1072,21 @@ static int prepare_secondary_rom(const struct boot_entry *rom, unsigned int mb_m
     size_t pos = 0;
     pos += (size_t)snprintf(out_buf + pos, 32768 - pos,
                             "# Patched in RAM by X6833B MultiBoot Manager for %s\n"
-                            "/dev/block/mapper/mb_system /system %s ro wait,first_stage_mount\n",
-                            rom->id, sys_fs);
+                            "/dev/block/dm-%u /system %s ro wait,first_stage_mount\n",
+                            rom->id, min_sys, sys_fs);
     if (has_prod) {
         pos += (size_t)snprintf(out_buf + pos, 32768 - pos,
-                                "/dev/block/mapper/mb_product /product %s ro wait,first_stage_mount\n",
-                                prod_fs);
+                                "/dev/block/dm-%u /product %s ro wait,first_stage_mount\n",
+                                min_prod, prod_fs);
     }
     if (has_sext) {
         pos += (size_t)snprintf(out_buf + pos, 32768 - pos,
-                                "/dev/block/mapper/mb_system_ext /system_ext %s ro wait,first_stage_mount\n",
-                                sext_fs);
+                                "/dev/block/dm-%u /system_ext %s ro wait,first_stage_mount\n",
+                                min_sext, sext_fs);
     }
     pos += (size_t)snprintf(out_buf + pos, 32768 - pos,
-                            "/dev/block/mapper/mb_metadata /metadata ext4 noatime,nosuid,nodev wait,check,formattable,first_stage_mount\n");
+                            "/dev/block/dm-%u /metadata ext4 noatime,nosuid,nodev wait,check,formattable,first_stage_mount\n",
+                            min_meta);
 
     char line[1024];
     while (fgets(line, sizeof(line), in)) {
@@ -1128,8 +1107,35 @@ static int prepare_secondary_rom(const struct boot_entry *rom, unsigned int mb_m
 
     write_str_file(FSTAB_PATH, out_buf);
     free(out_buf);
-    klog("Rewrote %s for secondary ROM %s (sys=%s prod=%d sext=%d)",
-         FSTAB_PATH, rom->id, sys_fs, has_prod, has_sext);
+    klog("Rewrote %s for %s (dm-%u sys=%s, dm-%u prod, dm-%u sext, dm-%u meta, dm-%u userdata_gsi)",
+         FSTAB_PATH, rom->id, min_sys, sys_fs, min_prod, min_sext, min_meta, min_data);
+
+    /* Mark immutable /gsi/dsu/booted + active=dsu + lp_names=userdata_gsi + save bootmgr.log in mb_metadata */
+    mkdir_p(MB_META_MNT, 0755);
+    if (mount("/dev/mapper/mb_metadata", MB_META_MNT, "ext4", 0, NULL) == 0) {
+        mkdir_p(MB_META_MNT "/gsi/dsu", 0755);
+        unlink(MB_META_MNT "/gsi/dsu/install_status");
+        unlink(MB_META_MNT "/gsi/dsu/one_shot_boot");
+        write_str_file(MB_META_MNT "/gsi/dsu/active", "dsu");
+        write_str_file(MB_META_MNT "/gsi/dsu/lp_names", "userdata_gsi\n");
+
+        const char *booted = MB_META_MNT "/gsi/dsu/booted";
+        int bfd = open(booted, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (bfd >= 0) {
+            int flags = 0;
+            if (ioctl(bfd, FS_IOC_GETFLAGS, &flags) == 0) {
+                flags |= FS_IMMUTABLE_FL;
+                ioctl(bfd, FS_IOC_SETFLAGS, &flags);
+            }
+            close(bfd);
+        }
+        klog("Stamped immutable /gsi/dsu/booted + active=dsu + lp_names=userdata_gsi");
+        write_str_file(MB_META_MNT "/bootmgr.log", bootlog_buf);
+        sync();
+        umount2(MB_META_MNT, 0);
+    } else {
+        klog("WARN: mount mb_metadata failed: %s", strerror(errno));
+    }
     return 0;
 }
 

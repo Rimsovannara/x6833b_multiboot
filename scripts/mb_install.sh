@@ -41,12 +41,12 @@ done
 
 echo "=== Creating isolated 32 MiB metadata.img (ext4) ==="
 dd if=/dev/zero of="${ROM_DIR}/metadata.img" bs=1M count=32 2>/dev/null
-mke2fs -t ext4 -F -b 4096 "${ROM_DIR}/metadata.img" >/dev/null
+mke2fs -t ext4 -F -E nodiscard -b 4096 "${ROM_DIR}/metadata.img" >/dev/null
 
 echo "=== Creating isolated ${DATA_GB} GiB contiguous userdata.img (ext4) ==="
 # Preallocate contiguous blocks (NOT sparse!) so FS_IOC_FIEMAP maps every sector cleanly via dm-linear
 dd if=/dev/zero of="${ROM_DIR}/userdata.img" bs=16M count=$((DATA_GB * 64)) 2>/dev/null
-mke2fs -t ext4 -F -b 4096 "${ROM_DIR}/userdata.img" >/dev/null
+mke2fs -t ext4 -F -E nodiscard -b 4096 "${ROM_DIR}/userdata.img" >/dev/null
 
 cat > "${ROM_DIR}/rom.cfg" <<EOF
 NAME=${ROM_NAME}
