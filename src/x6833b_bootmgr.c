@@ -307,6 +307,25 @@ static void populate_dev_nodes(void) {
     }
 }
 
+static void write_misc_bcb(const char *command) {
+    char misc_dev[128] = {0};
+    unsigned int maj = 0, min = 0;
+    if (find_partition_by_name("misc", misc_dev, sizeof(misc_dev), &maj, &min) != 0) {
+        klog("WARN: misc partition not found for BCB command %s", command);
+        return;
+    }
+    int fd = open(misc_dev, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return;
+    uint8_t bcb[2048];
+    memset(bcb, 0, sizeof(bcb));
+    snprintf((char *)bcb, 32, "%.31s", command);
+    ssize_t ignored = pwrite(fd, bcb, sizeof(bcb), 0);
+    (void)ignored;
+    fsync(fd);
+    close(fd);
+    klog("Wrote BCB '%s' to misc (%u:%u)", command, maj, min);
+}
+
 static void flush_bootlog_to_metadata(void) {
     char meta_dev[128] = {0};
     unsigned int maj = 0, min = 0;
@@ -1178,13 +1197,17 @@ int main(int argc, char **argv) {
     klog("Selected entry [%d]: %s (kind=%d)", choice, entries[choice].title, entries[choice].kind);
 
     if (entries[choice].kind == KIND_RECOVERY) {
+        flush_bootlog_to_metadata();
         if (mb_mounted) umount2(MB_MNT, MNT_DETACH);
+        write_misc_bcb("boot-recovery");
         sync();
         syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
                 LINUX_REBOOT_CMD_RESTART2, "recovery");
         msleep(1000);
     } else if (entries[choice].kind == KIND_FASTBOOT) {
+        flush_bootlog_to_metadata();
         if (mb_mounted) umount2(MB_MNT, MNT_DETACH);
+        write_misc_bcb("bootonce-bootloader");
         sync();
         syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
                 LINUX_REBOOT_CMD_RESTART2, "bootloader");
