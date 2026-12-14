@@ -319,25 +319,21 @@ static void populate_dev_nodes(void) {
     }
 }
 
-static void write_bcb_part(const char *partname, const char *command) {
+static void write_misc_bcb(const char *command) {
     char dev[128] = {0};
     unsigned int maj = 0, min = 0;
-    if (find_partition_by_name(partname, dev, sizeof(dev), &maj, &min) != 0) return;
+    if (find_partition_by_name("misc", dev, sizeof(dev), &maj, &min) != 0) return;
     int fd = open(dev, O_RDWR | O_CLOEXEC);
     if (fd < 0) return;
-    uint8_t bcb[2048];
-    memset(bcb, 0, sizeof(bcb));
-    snprintf((char *)bcb, 32, "%.31s", command);
-    ssize_t ignored = pwrite(fd, bcb, sizeof(bcb), 0);
+    /* Write ONLY the 32-byte BCB command field at offset 0 of misc (never touch 0x800 BCAB slot metadata or para!) */
+    char cmd_buf[32];
+    memset(cmd_buf, 0, sizeof(cmd_buf));
+    snprintf(cmd_buf, sizeof(cmd_buf), "%.31s", command);
+    ssize_t ignored = pwrite(fd, cmd_buf, sizeof(cmd_buf), 0);
     (void)ignored;
     fsync(fd);
     close(fd);
-    klog("Wrote BCB '%s' to %s (%u:%u)", command, partname, maj, min);
-}
-
-static void write_misc_bcb(const char *command) {
-    write_bcb_part("para", command);
-    write_bcb_part("misc", command);
+    klog("Wrote 32B BCB '%s' to misc (%u:%u)", command, maj, min);
 }
 
 static void flush_bootlog_to_metadata(void) {
