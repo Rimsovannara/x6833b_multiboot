@@ -67,6 +67,8 @@
 #define COL_ORANGE    0xD29922
 
 static int kmsg_fd = -1;
+static char bootlog_buf[8192];
+static size_t bootlog_len = 0;
 
 static void klog(const char *fmt, ...) {
     char buf[512];
@@ -78,6 +80,11 @@ static void klog(const char *fmt, ...) {
     if (n > 0 && n < (int)sizeof(buf) - 1 && buf[n - 1] != '\n') {
         buf[n++] = '\n';
         buf[n] = '\0';
+    }
+    if (n > 0 && bootlog_len + (size_t)n < sizeof(bootlog_buf) - 1) {
+        memcpy(bootlog_buf + bootlog_len, buf, (size_t)n);
+        bootlog_len += (size_t)n;
+        bootlog_buf[bootlog_len] = '\0';
     }
     if (kmsg_fd < 0) {
         kmsg_fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
@@ -198,6 +205,59 @@ static int find_partition_by_name(const char *partname, char *dev_out, size_t de
     return -1;
 }
 
+static int parse_sysfs_dev(const char *path, unsigned int *maj, unsigned int *min) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    int ok = (fscanf(f, "%u:%u", maj, min) == 2);
+    fclose(f);
+    return ok ? 0 : -1;
+}
+
+static void populate_dev_nodes(void) {
+    unsigned int maj = 0, min = 0;
+
+    /* DRM display (/dev/dri/card0 from sysfs) */
+    mkdir_p("/dev/dri", 0755);
+    if (parse_sysfs_dev("/sys/class/drm/card0/dev", &maj, &min) == 0) {
+        unlink("/dev/dri/card0");
+        mknod("/dev/dri/card0", S_IFCHR | 0600, makedev(maj, min));
+        klog("Created /dev/dri/card0 (%u:%u)", maj, min);
+    }
+
+    /* Input events (/dev/input/eventN from sysfs) */
+    mkdir_p("/dev/input", 0755);
+    DIR *d = opendir("/sys/class/input");
+    if (d) {
+        struct dirent *de;
+        int n_ev = 0;
+        while ((de = readdir(d)) != NULL) {
+            if (strncmp(de->d_name, "event", 5) != 0) continue;
+            char sys_dev[512], dev_node[512];
+            snprintf(sys_dev, sizeof(sys_dev), "/sys/class/input/%s/dev", de->d_name);
+            if (parse_sysfs_dev(sys_dev, &maj, &min) == 0) {
+                snprintf(dev_node, sizeof(dev_node), "/dev/input/%s", de->d_name);
+                unlink(dev_node);
+                mknod(dev_node, S_IFCHR | 0600, makedev(maj, min));
+                n_ev++;
+            }
+        }
+        closedir(d);
+        klog("Created %d /dev/input/event nodes", n_ev);
+    }
+}
+
+static void flush_bootlog_to_metadata(void) {
+    char meta_dev[128] = {0};
+    unsigned int maj = 0, min = 0;
+    if (find_partition_by_name("metadata", meta_dev, sizeof(meta_dev), &maj, &min) != 0) return;
+    mkdir_p("/mnt/mb_log", 0755);
+    if (mount(meta_dev, "/mnt/mb_log", "ext4", 0, NULL) == 0) {
+        write_str_file("/mnt/mb_log/bootmgr.log", bootlog_buf);
+        sync();
+        umount2("/mnt/mb_log", 0);
+    }
+}
+
 /* -------------------------------------------------------------------------
  * Minimal DRM/KMS Dumb Framebuffer Graphics (1080x2460 XRGB8888)
  * ------------------------------------------------------------------------- */
@@ -219,10 +279,13 @@ static int drm_init(struct mb_drm *ctx) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->fd = -1;
 
-    /* Wait up to 3s for /dev/dri/card0 */
+    /* Wait up to 3s for /sys/class/drm/card0/dev and create /dev/dri/card0 */
     for (int i = 0; i < 60; i++) {
-        ctx->fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
-        if (ctx->fd >= 0) break;
+        if (access("/sys/class/drm/card0/dev", R_OK) == 0) {
+            populate_dev_nodes();
+            ctx->fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+            if (ctx->fd >= 0) break;
+        }
         msleep(50);
     }
     if (ctx->fd < 0) {
@@ -1001,11 +1064,18 @@ int main(int argc, char **argv) {
     mkdir("/dev", 0755);
     mount("proc", "/proc", "proc", 0, NULL);
     mount("sysfs", "/sys", "sysfs", 0, NULL);
-    mount("devtmpfs", "/dev", "devtmpfs", 0, "mode=0755");
+    /* Android GKI 5.10 has no devtmpfs: mount tmpfs and mknod /dev nodes from /sys */
+    if (mount("devtmpfs", "/dev", "devtmpfs", 0, "mode=0755") != 0) {
+        mount("tmpfs", "/dev", "tmpfs", MS_NOSUID, "mode=0755");
+    }
+    mknod("/dev/null", S_IFCHR | 0666, makedev(1, 3));
+    mknod("/dev/kmsg", S_IFCHR | 0600, makedev(1, 11));
 
-    klog("Starting X6833B MultiBoot Manager v1.0 (pid=%d)", getpid());
+    klog("Starting X6833B MultiBoot Manager v1.0 (pid=%d, fstab=%d, mods=%d)",
+         getpid(), access(FSTAB_PATH, R_OK) == 0, access(MODULES_LOAD, R_OK) == 0);
 
     load_kernel_modules();
+    populate_dev_nodes();
 
     /* Wait briefly for UFS partitions & input devices to settle */
     char mb_dev[128] = {0};
@@ -1065,6 +1135,10 @@ int main(int argc, char **argv) {
         }
     } else {
         if (mb_mounted) umount2(MB_MNT, MNT_DETACH);
+    }
+
+    if (entries[choice].kind != KIND_SECONDARY) {
+        flush_bootlog_to_metadata();
     }
 
     if (kmsg_fd >= 0) {
