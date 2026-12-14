@@ -167,7 +167,7 @@ static int find_partition_by_name(const char *partname, char *dev_out, size_t de
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] == '.') continue;
-        char uevent_path[256];
+        char uevent_path[512];
         snprintf(uevent_path, sizeof(uevent_path), "/sys/class/block/%s/uevent", de->d_name);
         FILE *f = fopen(uevent_path, "r");
         if (!f) continue;
@@ -511,7 +511,7 @@ static void scan_boot_entries(int mb_mounted) {
             struct dirent *de;
             while ((de = readdir(d)) != NULL && entry_count < MAX_ROMS - 2) {
                 if (de->d_name[0] == '.') continue;
-                char sys_img[256];
+                char sys_img[512];
                 snprintf(sys_img, sizeof(sys_img), MB_MNT "/roms/%s/system.img", de->d_name);
                 if (access(sys_img, R_OK) != 0) continue;
 
@@ -521,9 +521,9 @@ static void scan_boot_entries(int mb_mounted) {
                 snprintf(e->id, sizeof(e->id), "%.60s", de->d_name);
                 snprintf(e->title, sizeof(e->title), "%.60s", de->d_name);
                 snprintf(e->subtitle, sizeof(e->subtitle), "Secondary ROM (/multiboot)");
-                snprintf(e->dir_path, sizeof(e->dir_path), MB_MNT "/roms/%s", de->d_name);
+                snprintf(e->dir_path, sizeof(e->dir_path), MB_MNT "/roms/%.120s", de->d_name);
 
-                char cfg_path[256];
+                char cfg_path[512];
                 snprintf(cfg_path, sizeof(cfg_path), MB_MNT "/roms/%s/rom.cfg", de->d_name);
                 parse_rom_cfg(cfg_path, e);
                 entry_count++;
@@ -610,7 +610,7 @@ static int open_input_devices(struct pollfd *pfds, int max_fds) {
     struct dirent *de;
     while ((de = readdir(d)) != NULL && count < max_fds) {
         if (strncmp(de->d_name, "event", 5) != 0) continue;
-        char path[128];
+        char path[512];
         snprintf(path, sizeof(path), "/dev/input/%s", de->d_name);
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd >= 0) {
