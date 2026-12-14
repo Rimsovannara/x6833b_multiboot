@@ -18,8 +18,8 @@ abort() {
 }
 
 ui_print "============================================"
-ui_print "   X6833B MultiBoot Manager v1.0 Installer  "
-ui_print "   Infinix Note 30 (MT6789) - Slot A & B    "
+ui_print "   X6833B MultiBoot Manager v1.1 Installer  "
+ui_print "   by RimSovannra  |  Slot A & Slot B       "
 ui_print "============================================"
 ui_print " "
 

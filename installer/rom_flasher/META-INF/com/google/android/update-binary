@@ -17,7 +17,7 @@ abort() {
 
 ui_print "============================================"
 ui_print "  X6833B MultiBoot Secondary ROM Installer  "
-ui_print "  Zero-PC Flasher for /multiboot/roms/      "
+ui_print "  by RimSovannra  |  Zero-PC ROM Flasher    "
 ui_print "============================================"
 ui_print " "
 

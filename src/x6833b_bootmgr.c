@@ -713,11 +713,12 @@ static void render_menu(struct mb_drm *ctx, int selected, int sec_left, int paus
     int card_w = (int)ctx->width - pad * 2;
 
     /* Header banner */
-    fill_rect(ctx, 0, 0, (int)ctx->width, 280, COL_CARD);
-    fill_rect(ctx, 0, 276, (int)ctx->width, 4, COL_ACCENT);
-    draw_text(ctx, pad, 110, "X6833B MULTIBOOT", 5, COL_TEXT);
-    draw_text(ctx, pad, 178, "Infinix Note 30 (MT6789)  v1.1", 3, COL_MUTED);
-    draw_text(ctx, pad, 224, mb_mounted ? "Storage: /multiboot READY" : "Storage: Primary only (no multiboot part)", 2, mb_mounted ? COL_GREEN : COL_ORANGE);
+    fill_rect(ctx, 0, 0, (int)ctx->width, 290, COL_CARD);
+    fill_rect(ctx, 0, 286, (int)ctx->width, 4, COL_ACCENT);
+    draw_text(ctx, pad, 88, "X6833B MULTIBOOT", 5, COL_TEXT);
+    draw_text(ctx, pad, 148, "by RimSovannra  -  MT6789 v1.1", 3, COL_ACCENT);
+    draw_text(ctx, pad, 196, "Infinix Note 30  |  Touch + Volume Keys", 2, COL_MUTED);
+    draw_text(ctx, pad, 236, mb_mounted ? "Storage: /multiboot READY" : "Storage: Primary only (no multiboot part)", 2, mb_mounted ? COL_GREEN : COL_ORANGE);
 
     /* ROM cards */
     int y = MENU_LIST_Y;
