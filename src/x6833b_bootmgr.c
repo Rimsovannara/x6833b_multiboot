@@ -766,10 +766,10 @@ static int open_input_devices(struct pollfd *pfds, int max_fds) {
     return count;
 }
 
-static int run_menu(struct mb_drm *ctx, int mb_mounted) {
+static int run_menu(struct mb_drm *ctx, int mb_mounted, int initial_sel) {
     struct pollfd pfds[MAX_INPUT_FDS];
     int nfds = open_input_devices(pfds, MAX_INPUT_FDS);
-    int selected = 0;
+    int selected = (initial_sel >= 0 && initial_sel < entry_count) ? initial_sel : 0;
     int paused = 0;
     uint64_t deadline = now_ms() + (uint64_t)TIMEOUT_SEC * 1000ULL;
     int last_sec = TIMEOUT_SEC;
@@ -1140,6 +1140,28 @@ static int prepare_secondary_rom(const struct boot_entry *rom, unsigned int mb_m
     return 0;
 }
 
+static int load_default_entry(int mb_mounted) {
+    if (!mb_mounted) return 0;
+    const char *cfg_paths[] = { MB_MNT "/next_boot.cfg", MB_MNT "/default.cfg" };
+    for (int c = 0; c < 2; c++) {
+        FILE *f = fopen(cfg_paths[c], "r");
+        if (!f) continue;
+        char want[64] = {0};
+        if (fgets(want, sizeof(want), f)) {
+            want[strcspn(want, "\r\n \t")] = '\0';
+            for (int i = 0; i < entry_count; i++) {
+                if (strcmp(entries[i].id, want) == 0) {
+                    fclose(f);
+                    klog("Pre-selected '%s' from %s (entry %d)", want, cfg_paths[c], i);
+                    return i;
+                }
+            }
+        }
+        fclose(f);
+    }
+    return 0;
+}
+
 /* -------------------------------------------------------------------------
  * Main PID 1 Entrypoint
  * ------------------------------------------------------------------------- */
@@ -1191,13 +1213,14 @@ int main(int argc, char **argv) {
 
     scan_boot_entries(mb_mounted);
 
-    int choice = 0;
+    int initial_sel = load_default_entry(mb_mounted);
+    int choice = initial_sel;
     struct mb_drm drm;
     if (drm_init(&drm) == 0) {
-        choice = run_menu(&drm, mb_mounted);
+        choice = run_menu(&drm, mb_mounted, initial_sel);
         drm_close(&drm);
     } else {
-        klog("DRM unavailable; falling through directly to Primary ROM");
+        klog("DRM unavailable; falling through directly to default entry %d", initial_sel);
     }
 
     if (choice < 0 || choice >= entry_count) choice = 0;
