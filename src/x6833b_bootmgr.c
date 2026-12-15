@@ -269,17 +269,22 @@ static void load_kernel_modules(void) {
         mod_load_dfs(targets[i]);
     }
 
-    /* 4. One quick second pass ONLY for softdeps not declared in modules.dep */
+    /* 4. Quick softdep passes ONLY over modules that failed DFS (never re-scans loaded ones) */
     int retry_ok = 0;
-    for (int i = 0; i < mod_graph_cnt; i++) {
-        if (mod_graph[i].state == 3) {
-            int r = try_insmod_file(mod_graph[i].name);
-            if (r >= 0) {
-                if (r == 1) mod_loaded_cnt++;
-                mod_graph[i].state = 2;
-                retry_ok++;
+    for (int pass = 0; pass < 6; pass++) {
+        int pass_ok = 0;
+        for (int i = 0; i < mod_graph_cnt; i++) {
+            if (mod_graph[i].state == 3) {
+                int r = try_insmod_file(mod_graph[i].name);
+                if (r >= 0) {
+                    if (r == 1) mod_loaded_cnt++;
+                    mod_graph[i].state = 2;
+                    pass_ok++;
+                    retry_ok++;
+                }
             }
         }
+        if (pass_ok == 0) break;
     }
 
     int failed = 0;
@@ -603,9 +608,15 @@ static void drm_present_rows(struct mb_drm *ctx, int y, int h) {
         int y0 = y < 0 ? 0 : y;
         int y1 = y + h > (int)ctx->height ? (int)ctx->height : y + h;
         if (y1 > y0) {
-            size_t off = (size_t)y0 * (size_t)ctx->pitch;
-            size_t bytes = (size_t)(y1 - y0) * (size_t)ctx->pitch;
-            memcpy((uint8_t *)ctx->fb + off, (uint8_t *)ctx->back + off, bytes);
+            /* Use strict 32-bit aligned word stores (never glibc memcpy/DC ZVA on ARM64 DRM dumb buffers!) */
+            size_t stride_words = (size_t)(ctx->pitch / 4);
+            size_t start_word = (size_t)y0 * stride_words;
+            size_t count_words = (size_t)(y1 - y0) * stride_words;
+            volatile uint32_t *dst = (volatile uint32_t *)(ctx->fb + start_word);
+            const uint32_t *src = ctx->back + start_word;
+            for (size_t i = 0; i < count_words; i++) {
+                dst[i] = src[i];
+            }
         }
     }
     drm_flush(ctx);
@@ -618,7 +629,9 @@ static void drm_close(struct mb_drm *ctx) {
         ctx->back = NULL;
     }
     if (ctx->fb) {
-        memset(ctx->fb, 0, (size_t)ctx->size);
+        volatile uint32_t *dst = (volatile uint32_t *)ctx->fb;
+        size_t nwords = (size_t)(ctx->size / 4);
+        for (size_t i = 0; i < nwords; i++) dst[i] = 0;
         drm_flush(ctx);
         munmap(ctx->fb, (size_t)ctx->size);
         ctx->fb = NULL;
