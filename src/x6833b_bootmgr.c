@@ -30,6 +30,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <linux/dm-ioctl.h>
@@ -53,7 +54,7 @@
 #define MB_META_MNT "/mnt/mb_meta"
 #define MAX_ROMS 16
 #define MAX_INPUT_FDS 16
-#define TIMEOUT_SEC 7
+#define TIMEOUT_SEC 5
 
 /* Colors (0x00RRGGBB) */
 #define COL_BG        0x0D1117
@@ -157,85 +158,136 @@ static int try_insmod_file(const char *rel_or_base) {
     return -1;                     /* unmet dep or non-fatal hw mismatch */
 }
 
+/* -------------------------------------------------------------------------
+ * 1-Pass Dependency-Ordered Kernel Module Loader (modules.dep DFS + modules.load)
+ * Loads dependencies before dependents in a single pass, eliminating 8x retry waste!
+ * ------------------------------------------------------------------------- */
+#define MAX_MODS 320
+#define MAX_DEPS 16
+
+struct mod_node {
+    char name[96];
+    int deps[MAX_DEPS];
+    int ndep;
+    uint8_t state; /* 0=unvisited, 1=visiting, 2=done, 3=failed */
+};
+
+static struct mod_node mod_graph[MAX_MODS];
+static int mod_graph_cnt = 0;
+
+static int mod_find_or_add(const char *raw) {
+    const char *bn = strrchr(raw, '/');
+    bn = bn ? bn + 1 : raw;
+    if (!*bn) return -1;
+    for (int i = 0; i < mod_graph_cnt; i++) {
+        if (strcmp(mod_graph[i].name, bn) == 0) return i;
+    }
+    if (mod_graph_cnt >= MAX_MODS) return -1;
+    int idx = mod_graph_cnt++;
+    memset(&mod_graph[idx], 0, sizeof(mod_graph[idx]));
+    snprintf(mod_graph[idx].name, sizeof(mod_graph[idx].name), "%.95s", bn);
+    return idx;
+}
+
+static int mod_loaded_cnt = 0;
+
+static void mod_load_dfs(int idx) {
+    if (idx < 0 || idx >= mod_graph_cnt) return;
+    if (mod_graph[idx].state != 0) return;
+    mod_graph[idx].state = 1; /* visiting (cycle guard) */
+    for (int d = 0; d < mod_graph[idx].ndep; d++) {
+        mod_load_dfs(mod_graph[idx].deps[d]);
+    }
+    int r = try_insmod_file(mod_graph[idx].name);
+    if (r == 1) {
+        mod_loaded_cnt++;
+        mod_graph[idx].state = 2;
+    } else if (r == 0) {
+        mod_graph[idx].state = 2;
+    } else {
+        mod_graph[idx].state = 3;
+    }
+}
+
 static void load_kernel_modules(void) {
-    /* Collect all module names from modules.load AND modules.dep */
-    char mods[320][128];
-    int nmods = 0;
+    uint64_t t0 = now_ms();
+    mod_graph_cnt = 0;
+    mod_loaded_cnt = 0;
 
-    FILE *f = fopen(MODULES_LOAD, "r");
-    if (!f) {
-        klog("modules.load not found (%s)", strerror(errno));
-        return;
-    }
-    char line[512];
-    while (fgets(line, sizeof(line), f) && nmods < 320) {
-        char *s = line;
-        while (*s == ' ' || *s == '\t') s++;
-        char *e = s + strlen(s);
-        while (e > s && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = '\0';
-        if (!*s || *s == '#') continue;
-        snprintf(mods[nmods++], sizeof(mods[0]), "%.120s", s);
-    }
-    fclose(f);
-
-    /* Also append any extra dependency .ko files referenced in modules.dep */
+    /* 1. Build dependency graph from modules.dep */
     FILE *df = fopen(MODULES_DIR "/modules.dep", "r");
+    char line[512];
     if (df) {
-        while (fgets(line, sizeof(line), df) && nmods < 320) {
+        while (fgets(line, sizeof(line), df)) {
             char *colon = strchr(line, ':');
             if (!colon) continue;
+            *colon = '\0';
+            char *lhs = line;
+            while (*lhs == ' ' || *lhs == '\t') lhs++;
+            int m_idx = mod_find_or_add(lhs);
+            if (m_idx < 0) continue;
             char *p = colon + 1;
             char *tok;
             while ((tok = strtok(p, " \t\r\n")) != NULL) {
                 p = NULL;
-                const char *bn = strrchr(tok, '/');
-                bn = bn ? bn + 1 : tok;
-                int dup = 0;
-                for (int i = 0; i < nmods; i++) {
-                    if (strcmp(mods[i], bn) == 0) { dup = 1; break; }
-                }
-                if (!dup && nmods < 320) {
-                    snprintf(mods[nmods++], sizeof(mods[0]), "%.120s", bn);
+                int d_idx = mod_find_or_add(tok);
+                if (d_idx >= 0 && mod_graph[m_idx].ndep < MAX_DEPS) {
+                    mod_graph[m_idx].deps[mod_graph[m_idx].ndep++] = d_idx;
                 }
             }
         }
         fclose(df);
     }
 
-    /* Ensure MediaTek watchdog syscon-reboot-mode is always loaded for Recovery/Fastboot */
+    /* 2. Collect ordered target list from modules.load + reboot-mode drivers */
+    int targets[MAX_MODS];
+    int ntargets = 0;
+    FILE *f = fopen(MODULES_LOAD, "r");
+    if (!f) {
+        klog("modules.load not found (%s)", strerror(errno));
+        return;
+    }
+    while (fgets(line, sizeof(line), f) && ntargets < MAX_MODS) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        char *e = s + strlen(s);
+        while (e > s && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = '\0';
+        if (!*s || *s == '#') continue;
+        int idx = mod_find_or_add(s);
+        if (idx >= 0) targets[ntargets++] = idx;
+    }
+    fclose(f);
+
     const char *extra_mods[] = { "reboot-mode.ko", "syscon-reboot-mode.ko" };
     for (size_t e = 0; e < sizeof(extra_mods) / sizeof(extra_mods[0]); e++) {
-        int dup = 0;
-        for (int i = 0; i < nmods; i++) {
-            if (strcmp(mods[i], extra_mods[e]) == 0) { dup = 1; break; }
-        }
-        if (!dup && nmods < 320) {
-            snprintf(mods[nmods++], sizeof(mods[0]), "%.120s", extra_mods[e]);
-        }
+        int idx = mod_find_or_add(extra_mods[e]);
+        if (idx >= 0 && ntargets < MAX_MODS) targets[ntargets++] = idx;
     }
 
-    uint8_t done[320] = {0};
-    int total_loaded = 0, passes = 0;
-    for (int pass = 0; pass < 8; pass++) {
-        int pass_loaded = 0;
-        passes = pass + 1;
-        for (int i = 0; i < nmods; i++) {
-            if (done[i]) continue;
-            int r = try_insmod_file(mods[i]);
-            if (r == 1) {
-                done[i] = 1;
-                pass_loaded++;
-                total_loaded++;
-            } else if (r == 0) {
-                done[i] = 1;
+    /* 3. Single DFS pass loads every dependency before its consumer */
+    for (int i = 0; i < ntargets; i++) {
+        mod_load_dfs(targets[i]);
+    }
+
+    /* 4. One quick second pass ONLY for softdeps not declared in modules.dep */
+    int retry_ok = 0;
+    for (int i = 0; i < mod_graph_cnt; i++) {
+        if (mod_graph[i].state == 3) {
+            int r = try_insmod_file(mod_graph[i].name);
+            if (r >= 0) {
+                if (r == 1) mod_loaded_cnt++;
+                mod_graph[i].state = 2;
+                retry_ok++;
             }
         }
-        if (pass_loaded == 0) break;
     }
 
-    int remaining = 0;
-    for (int i = 0; i < nmods; i++) if (!done[i]) remaining++;
-    klog("modules: total=%d loaded=%d remaining=%d passes=%d", nmods, total_loaded, remaining, passes);
+    int failed = 0;
+    for (int i = 0; i < mod_graph_cnt; i++) {
+        if (mod_graph[i].state == 3) failed++;
+    }
+    klog("modules: loaded=%d retry_ok=%d skipped=%d in %llu ms",
+         mod_loaded_cnt, retry_ok, failed, (unsigned long long)(now_ms() - t0));
 }
 
 /* -------------------------------------------------------------------------
@@ -363,6 +415,7 @@ struct mb_drm {
     uint32_t pitch;
     uint64_t size;
     uint32_t *fb;
+    uint32_t *back; /* cached RAM backbuffer for fast tear-free rendering */
     struct drm_mode_modeinfo mode;
 };
 
@@ -527,10 +580,12 @@ static int drm_init(struct mb_drm *ctx) {
         klog("DRM SETCRTC failed: %s", strerror(errno));
     }
 
+    ctx->back = malloc((size_t)ctx->size);
+
     /* Turn on LCD backlight (~55% of 4095) */
     write_str_file("/sys/class/leds/lcd-backlight/brightness", "2200");
-    klog("DRM initialized: %ux%u pitch=%u crtc=%u conn=%u",
-         ctx->width, ctx->height, ctx->pitch, ctx->crtc_id, ctx->conn_id);
+    klog("DRM initialized: %ux%u pitch=%u crtc=%u conn=%u backbuf=%d",
+         ctx->width, ctx->height, ctx->pitch, ctx->crtc_id, ctx->conn_id, ctx->back != NULL);
     return 0;
 }
 
@@ -542,8 +597,26 @@ static void drm_flush(struct mb_drm *ctx) {
     ioctl(ctx->fd, DRM_IOCTL_MODE_DIRTYFB, &dirty);
 }
 
+static void drm_present_rows(struct mb_drm *ctx, int y, int h) {
+    if (!ctx || ctx->fd < 0 || !ctx->fb) return;
+    if (ctx->back) {
+        int y0 = y < 0 ? 0 : y;
+        int y1 = y + h > (int)ctx->height ? (int)ctx->height : y + h;
+        if (y1 > y0) {
+            size_t off = (size_t)y0 * (size_t)ctx->pitch;
+            size_t bytes = (size_t)(y1 - y0) * (size_t)ctx->pitch;
+            memcpy((uint8_t *)ctx->fb + off, (uint8_t *)ctx->back + off, bytes);
+        }
+    }
+    drm_flush(ctx);
+}
+
 static void drm_close(struct mb_drm *ctx) {
     if (!ctx || ctx->fd < 0) return;
+    if (ctx->back) {
+        free(ctx->back);
+        ctx->back = NULL;
+    }
     if (ctx->fb) {
         memset(ctx->fb, 0, (size_t)ctx->size);
         drm_flush(ctx);
@@ -564,14 +637,15 @@ static void drm_close(struct mb_drm *ctx) {
 }
 
 static void fill_rect(struct mb_drm *ctx, int x, int y, int w, int h, uint32_t col) {
-    if (!ctx->fb) return;
+    uint32_t *target = ctx->back ? ctx->back : ctx->fb;
+    if (!target) return;
     uint32_t stride = ctx->pitch / 4;
     int x0 = x < 0 ? 0 : x;
     int y0 = y < 0 ? 0 : y;
     int x1 = x + w > (int)ctx->width ? (int)ctx->width : x + w;
     int y1 = y + h > (int)ctx->height ? (int)ctx->height : y + h;
     for (int row = y0; row < y1; row++) {
-        uint32_t *dst = ctx->fb + (size_t)row * stride + x0;
+        uint32_t *dst = target + (size_t)row * stride + x0;
         for (int col_i = x0; col_i < x1; col_i++) {
             *dst++ = col;
         }
@@ -579,6 +653,8 @@ static void fill_rect(struct mb_drm *ctx, int x, int y, int w, int h, uint32_t c
 }
 
 static void draw_char(struct mb_drm *ctx, int x, int y, char c, int scale, uint32_t col) {
+    uint32_t *target = ctx->back ? ctx->back : ctx->fb;
+    if (!target) return;
     if (c < 0x20 || c > 0x7E) c = '?';
     const uint8_t *glyph = FONT8X8[(int)c - 0x20];
     uint32_t stride = ctx->pitch / 4;
@@ -594,7 +670,7 @@ static void draw_char(struct mb_drm *ctx, int x, int y, char c, int scale, uint3
                     for (int sx = 0; sx < scale; sx++) {
                         int xx = px + sx;
                         if (xx >= 0 && xx < (int)ctx->width) {
-                            ctx->fb[(size_t)yy * stride + xx] = col;
+                            target[(size_t)yy * stride + xx] = col;
                         }
                     }
                 }
@@ -717,6 +793,36 @@ static void scan_boot_entries(int mb_mounted) {
 #define FOOTER_H     300
 #define BOOT_BTN_H   96
 
+static int load_timeout_sec(int mb_mounted) {
+    if (!mb_mounted) return TIMEOUT_SEC;
+    FILE *f = fopen(MB_MNT "/timeout.cfg", "r");
+    if (!f) return TIMEOUT_SEC;
+    int val = TIMEOUT_SEC;
+    if (fscanf(f, "%d", &val) == 1 && val >= 1 && val <= 30) {
+        fclose(f);
+        return val;
+    }
+    fclose(f);
+    return TIMEOUT_SEC;
+}
+
+static void draw_countdown_strip(struct mb_drm *ctx, int sec_left, int paused) {
+    int pad = MENU_PAD;
+    int fy = (int)ctx->height - FOOTER_H;
+    int cy = fy + 196;
+    int ch = 64;
+    fill_rect(ctx, 0, cy, (int)ctx->width, ch, COL_CARD);
+    char timer_str[64];
+    if (paused) {
+        snprintf(timer_str, sizeof(timer_str), "Timer paused - tap BOOT or press POWER");
+        draw_text(ctx, pad, fy + 206, timer_str, 2, COL_ORANGE);
+    } else {
+        snprintf(timer_str, sizeof(timer_str), "Auto-booting in %d s...", sec_left);
+        draw_text(ctx, pad, fy + 206, timer_str, 3, COL_GREEN);
+    }
+    drm_present_rows(ctx, cy, ch);
+}
+
 static void render_menu(struct mb_drm *ctx, int selected, int sec_left, int paused, int mb_mounted) {
     fill_rect(ctx, 0, 0, (int)ctx->width, (int)ctx->height, COL_BG);
 
@@ -727,11 +833,23 @@ static void render_menu(struct mb_drm *ctx, int selected, int sec_left, int paus
     fill_rect(ctx, 0, 0, (int)ctx->width, 290, COL_CARD);
     fill_rect(ctx, 0, 286, (int)ctx->width, 4, COL_ACCENT);
     draw_text(ctx, pad, 88, "X6833B MULTIBOOT", 5, COL_TEXT);
-    draw_text(ctx, pad, 148, "by RimSovannra  -  MT6789 v1.2", 3, COL_ACCENT);
+    draw_text(ctx, pad, 148, "by RimSovannra  -  MT6789 v1.3", 3, COL_ACCENT);
     char sub_hdr[96];
     snprintf(sub_hdr, sizeof(sub_hdr), "Infinix Note 30 (%s)  |  Touch + Keys", active_slot_label);
     draw_text(ctx, pad, 196, sub_hdr, 2, COL_MUTED);
-    draw_text(ctx, pad, 236, mb_mounted ? "Storage: /multiboot READY" : "Storage: Primary only (no multiboot part)", 2, mb_mounted ? COL_GREEN : COL_ORANGE);
+    char stor_hdr[96];
+    if (mb_mounted) {
+        struct statvfs sv;
+        if (statvfs(MB_MNT, &sv) == 0) {
+            unsigned long long free_gb = ((unsigned long long)sv.f_bavail * (unsigned long long)sv.f_frsize) / (1024ULL * 1024ULL * 1024ULL);
+            snprintf(stor_hdr, sizeof(stor_hdr), "Storage: /multiboot READY (%llu GiB free)", free_gb);
+        } else {
+            snprintf(stor_hdr, sizeof(stor_hdr), "Storage: /multiboot READY");
+        }
+    } else {
+        snprintf(stor_hdr, sizeof(stor_hdr), "Storage: Primary only (no multiboot part)");
+    }
+    draw_text(ctx, pad, 236, stor_hdr, 2, mb_mounted ? COL_GREEN : COL_ORANGE);
 
     /* ROM cards */
     int y = MENU_LIST_Y;
@@ -773,7 +891,7 @@ static void render_menu(struct mb_drm *ctx, int selected, int sec_left, int paus
         draw_text(ctx, pad, fy + 206, timer_str, 3, COL_GREEN);
     }
 
-    drm_flush(ctx);
+    drm_present_rows(ctx, 0, (int)ctx->height);
 }
 
 /* -------------------------------------------------------------------------
@@ -867,8 +985,9 @@ static int run_menu(struct mb_drm *ctx, int mb_mounted, int initial_sel) {
     int nfds = open_input_devices(pfds, devs, MAX_INPUT_FDS);
     int selected = (initial_sel >= 0 && initial_sel < entry_count) ? initial_sel : 0;
     int paused = 0;
-    uint64_t deadline = now_ms() + (uint64_t)TIMEOUT_SEC * 1000ULL;
-    int last_sec = TIMEOUT_SEC;
+    int timeout_sec = load_timeout_sec(mb_mounted);
+    uint64_t deadline = now_ms() + (uint64_t)timeout_sec * 1000ULL;
+    int last_sec = timeout_sec;
 
     render_menu(ctx, selected, last_sec, paused, mb_mounted);
 
@@ -879,7 +998,7 @@ static int run_menu(struct mb_drm *ctx, int mb_mounted, int initial_sel) {
             int sec_left = (int)((deadline - now + 999) / 1000);
             if (sec_left != last_sec) {
                 last_sec = sec_left;
-                render_menu(ctx, selected, sec_left, paused, mb_mounted);
+                draw_countdown_strip(ctx, sec_left, paused);
             }
         }
 
