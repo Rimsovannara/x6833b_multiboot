@@ -1,21 +1,21 @@
 # X6833B MultiBoot Manager
 
-**by RimSovannra** · **v1.1** · **Slot A & B** · **Touch + Keys** · **Zero `lk` Patch**
+**by RimSovannra** · **v1.2** · **Slot A & B** · **Touch + Keys** · **Zero `lk` Patch**
 
-[![Download Installer](https://img.shields.io/badge/Download-MultiBoot%20v1.1-2ea44f?style=for-the-badge&logo=github)](https://github.com/Rimsovannara/x6833b_multiboot/releases/latest)
-[![ROM Installer](https://img.shields.io/badge/Zero--PC-ROM%20Flasher-1f6feb?style=for-the-badge)](https://github.com/Rimsovannara/x6833b_multiboot/releases/download/v1.1/X6833B-MultiBoot-v1.1-ROM-Installer.zip)
+[![Download Installer](https://img.shields.io/badge/Download-MultiBoot%20v1.2-2ea44f?style=for-the-badge&logo=github)](https://github.com/Rimsovannara/x6833b_multiboot/releases/latest)
+[![ROM Installer](https://img.shields.io/badge/Zero--PC-ROM%20Flasher-1f6feb?style=for-the-badge)](https://github.com/Rimsovannara/x6833b_multiboot/releases/download/v1.2/X6833B-MultiBoot-v1.2-ROM-Installer.zip)
 
 Native `1080×2460` graphical **Dual / Triple / Multi-Boot** menu for **Infinix Note 30 (`X6833B` / Helio G99 `MT6789`)**. Runs every ROM at **native UFS 2.2 speed** (`FIEMAP` + `dm-linear`) with **100% isolated encrypted `/data`** — zero `lk` patching, zero stock `vendor` patching, works on **KernelSU / Stock non-rooted** and **both Slot A & Slot B**.
 
 ---
 
-## 1-Tap Downloads (`v1.1`)
+## 1-Tap Downloads (`v1.2`)
 
 | File | Purpose |
 | :--- | :--- |
-| [**MultiBoot `v1.1` Installer**](https://github.com/Rimsovannara/x6833b_multiboot/releases/download/v1.1/X6833B-MultiBoot-v1.1-Installer.zip) | Flash in OrangeFox / TWRP to install or update boot menu |
-| [**Zero-PC ROM Installer**](https://github.com/Rimsovannara/x6833b_multiboot/releases/download/v1.1/X6833B-MultiBoot-v1.1-ROM-Installer.zip) | Flash any ROM ZIP in `/sdcard/MultiBoot_Install/` as ROM 2/3 |
-| [**MultiBoot Uninstaller**](https://github.com/Rimsovannara/x6833b_multiboot/releases/download/v1.1/X6833B-MultiBoot-v1.1-Uninstaller.zip) | Cleanly removes MultiBoot & restores original `boot` |
+| [**MultiBoot `v1.2` Installer**](https://github.com/Rimsovannara/x6833b_multiboot/releases/download/v1.2/X6833B-MultiBoot-v1.2-Installer.zip) | Flash in OrangeFox / TWRP to install or update boot menu |
+| [**Zero-PC ROM Installer**](https://github.com/Rimsovannara/x6833b_multiboot/releases/download/v1.2/X6833B-MultiBoot-v1.2-ROM-Installer.zip) | Flash any ROM ZIP in `/sdcard/MultiBoot_Install/` as ROM 2/3 |
+| [**MultiBoot Uninstaller**](https://github.com/Rimsovannara/x6833b_multiboot/releases/download/v1.2/X6833B-MultiBoot-v1.2-Uninstaller.zip) | Cleanly removes MultiBoot & restores original `boot` |
 
 ---
 
@@ -34,7 +34,7 @@ Native `1080×2460` graphical **Dual / Triple / Multi-Boot** menu for **Infinix 
 
 ### 1. Install MultiBoot Menu
 1. Boot into **OrangeFox** or **TWRP**.
-2. Flash **`X6833B-MultiBoot-v1.1-Installer.zip`** (auto-detects `boot_a`/`boot_b` and KernelSU/Stock; saves backup to `/sdcard/X6833B_MultiBoot_Backup/`).
+2. Flash **`X6833B-MultiBoot-v1.2-Installer.zip`** (auto-detects `boot_a`/`boot_b` and KernelSU/Stock; saves backup to `/sdcard/X6833B_MultiBoot_Backup/`).
 3. Reboot — you'll see the **X6833B MULTIBOOT** screen!
 
 ### 2. Create `/multiboot` Partition *(One-Time)*
@@ -42,7 +42,7 @@ Native `1080×2460` graphical **Dual / Triple / Multi-Boot** menu for **Infinix 
 
 ### 3. Add ROM 2 / ROM 3 *(Zero PC!)*
 1. Copy any `X6833B` ROM ZIP into **`/sdcard/MultiBoot_Install/`**.
-2. Boot **OrangeFox Recovery** → flash **`X6833B-MultiBoot-v1.1-ROM-Installer.zip`**.
+2. Boot **OrangeFox Recovery** → flash **`X6833B-MultiBoot-v1.2-ROM-Installer.zip`**.
 3. Reboot → pick your new ROM in the MultiBoot menu!
 
 > Switching ROMs **never wipes or resets** your other ROMs — every ROM keeps its own apps, accounts, and encrypted `/data` permanently.
