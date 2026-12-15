@@ -19,12 +19,13 @@ Native `1080×2460` graphical **Dual / Triple / Multi-Boot** menu for **Infinix 
 
 ---
 
-## Live-Verified on `X6833B`
+## Live-Verified Triple-Boot on `X6833B`
 
 | Slot & ROM | Status |
 | :--- | :--- |
 | **ROM 1:** AxionOS 2.9 (A16)<br>`128 GiB` stock `super` + `userdata` | Verified (`100%` untouched) |
 | **ROM 2:** HyperOS 4 Global (A17)<br>`32 GiB` isolated `f2fs` + `inlinecrypt` | Verified (`0` crashes, 120 Hz, GMS, RIL, Wi-Fi, Audio, Cam, FP) |
+| **ROM 3:** Evolution X 12.4 (A17)<br>`24 GiB` isolated `f2fs` + `inlinecrypt` | Verified (28s boot, `23 GiB` free, RIL, Wi-Fi, Audio, Cam, FP) |
 | **Recovery / Fastboot / `fastbootd`**<br>Menu + `<1ms` bootconfig bypass | Verified (1-try direct boot on Slot A & Slot B) |
 
 ---
