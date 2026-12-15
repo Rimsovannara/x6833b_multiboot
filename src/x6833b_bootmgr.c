@@ -69,6 +69,7 @@
 static int kmsg_fd = -1;
 static char bootlog_buf[8192];
 static size_t bootlog_len = 0;
+static char active_slot_label[16] = "A/B";
 
 static void klog(const char *fmt, ...) {
     char buf[512];
@@ -683,13 +684,23 @@ static void scan_boot_entries(int mb_mounted) {
             }
             closedir(d);
         }
+        /* Sort secondary ROM entries alphabetically by title for clean menu order */
+        for (int i = 2; i < entry_count; i++) {
+            struct boot_entry key = entries[i];
+            int j = i - 1;
+            while (j >= 1 && strcasecmp(entries[j].title, key.title) > 0) {
+                entries[j + 1] = entries[j];
+                j--;
+            }
+            entries[j + 1] = key;
+        }
     }
 
     /* Recovery & Fastboot */
     entries[entry_count].kind = KIND_RECOVERY;
     snprintf(entries[entry_count].id, sizeof(entries[0].id), "recovery");
-    snprintf(entries[entry_count].title, sizeof(entries[0].title), "OrangeFox Recovery");
-    snprintf(entries[entry_count].subtitle, sizeof(entries[0].subtitle), "Reboot into custom recovery");
+    snprintf(entries[entry_count].title, sizeof(entries[0].title), "Recovery Mode");
+    snprintf(entries[entry_count].subtitle, sizeof(entries[0].subtitle), "Reboot into OrangeFox / TWRP / SHRP");
     entry_count++;
 
     entries[entry_count].kind = KIND_FASTBOOT;
@@ -716,8 +727,10 @@ static void render_menu(struct mb_drm *ctx, int selected, int sec_left, int paus
     fill_rect(ctx, 0, 0, (int)ctx->width, 290, COL_CARD);
     fill_rect(ctx, 0, 286, (int)ctx->width, 4, COL_ACCENT);
     draw_text(ctx, pad, 88, "X6833B MULTIBOOT", 5, COL_TEXT);
-    draw_text(ctx, pad, 148, "by RimSovannra  -  MT6789 v1.1", 3, COL_ACCENT);
-    draw_text(ctx, pad, 196, "Infinix Note 30  |  Touch + Volume Keys", 2, COL_MUTED);
+    draw_text(ctx, pad, 148, "by RimSovannra  -  MT6789 v1.2", 3, COL_ACCENT);
+    char sub_hdr[96];
+    snprintf(sub_hdr, sizeof(sub_hdr), "Infinix Note 30 (%s)  |  Touch + Keys", active_slot_label);
+    draw_text(ctx, pad, 196, sub_hdr, 2, COL_MUTED);
     draw_text(ctx, pad, 236, mb_mounted ? "Storage: /multiboot READY" : "Storage: Primary only (no multiboot part)", 2, mb_mounted ? COL_GREEN : COL_ORANGE);
 
     /* ROM cards */
@@ -764,15 +777,17 @@ static void render_menu(struct mb_drm *ctx, int selected, int sec_left, int paus
 }
 
 /* -------------------------------------------------------------------------
- * Input event polling (Volume Up / Volume Down / Power + mtk-tpd Touch)
+ * Input event polling (Volume Up / Volume Down / Power + MT Protocol A/B Touch)
  * ------------------------------------------------------------------------- */
 struct input_dev_info {
     int is_touch;
     int min_x, max_x;
     int min_y, max_y;
     int cur_x, cur_y;
-    int touching;
-    int moved_valid;
+    int in_contact;
+    int got_xy;
+    int saw_mt_in_frame;
+    uint64_t last_tap_ms;
 };
 
 static int open_input_devices(struct pollfd *pfds, struct input_dev_info *info, int max_fds) {
@@ -806,6 +821,44 @@ static int open_input_devices(struct pollfd *pfds, struct input_dev_info *info, 
     }
     closedir(d);
     return count;
+}
+
+static void handle_touch_tap(struct mb_drm *ctx, struct input_dev_info *d,
+                             int *selected, int *paused, int *boot_now,
+                             int last_sec, int mb_mounted) {
+    if (!d->in_contact || !d->got_xy) return;
+    d->in_contact = 0;
+    d->got_xy = 0;
+    uint64_t t = now_ms();
+    if (t - d->last_tap_ms < 180ULL) return;
+    d->last_tap_ms = t;
+
+    int px = (int)(((int64_t)(d->cur_x - d->min_x) * (int64_t)ctx->width) /
+                   (d->max_x - d->min_x));
+    int py = (int)(((int64_t)(d->cur_y - d->min_y) * (int64_t)ctx->height) /
+                   (d->max_y - d->min_y));
+    klog("Touch tap: raw=(%d,%d) -> px=(%d,%d)", d->cur_x, d->cur_y, px, py);
+
+    int fy = (int)ctx->height - FOOTER_H;
+    if (px >= MENU_PAD && px <= (int)ctx->width - MENU_PAD) {
+        if (py >= fy + 20 && py <= fy + 28 + BOOT_BTN_H + 16) {
+            *boot_now = 1;
+            return;
+        }
+        for (int r = 0; r < entry_count; r++) {
+            int ry = MENU_LIST_Y + r * (MENU_ROW_H + MENU_ROW_GAP);
+            if (py >= ry && py <= ry + MENU_ROW_H) {
+                if (r == *selected && *paused) {
+                    *boot_now = 1;
+                } else {
+                    *paused = 1;
+                    *selected = r;
+                    render_menu(ctx, *selected, last_sec, *paused, mb_mounted);
+                }
+                return;
+            }
+        }
+    }
 }
 
 static int run_menu(struct mb_drm *ctx, int mb_mounted, int initial_sel) {
@@ -851,79 +904,38 @@ static int run_menu(struct mb_drm *ctx, int mb_mounted, int initial_sel) {
                         boot_now = 1;
                         break;
                     } else if (ev.code == BTN_TOUCH && devs[i].is_touch) {
-                        devs[i].touching = 1;
+                        devs[i].in_contact = 1;
                     }
                 } else if (devs[i].is_touch) {
                     if (ev.type == EV_ABS) {
                         if (ev.code == ABS_MT_POSITION_X) {
                             devs[i].cur_x = ev.value;
-                            devs[i].moved_valid = 1;
+                            devs[i].got_xy = 1;
+                            devs[i].saw_mt_in_frame = 1;
+                            devs[i].in_contact = 1;
                         } else if (ev.code == ABS_MT_POSITION_Y) {
                             devs[i].cur_y = ev.value;
-                            devs[i].moved_valid = 1;
+                            devs[i].got_xy = 1;
+                            devs[i].saw_mt_in_frame = 1;
+                            devs[i].in_contact = 1;
                         } else if (ev.code == ABS_MT_TRACKING_ID) {
                             if (ev.value >= 0) {
-                                devs[i].touching = 1;
-                            } else if (devs[i].touching && devs[i].moved_valid) {
-                                devs[i].touching = 0;
-                                int px = (int)(((int64_t)(devs[i].cur_x - devs[i].min_x) * (int64_t)ctx->width) /
-                                               (devs[i].max_x - devs[i].min_x));
-                                int py = (int)(((int64_t)(devs[i].cur_y - devs[i].min_y) * (int64_t)ctx->height) /
-                                               (devs[i].max_y - devs[i].min_y));
-                                int fy = (int)ctx->height - FOOTER_H;
-                                if (px >= MENU_PAD && px <= (int)ctx->width - MENU_PAD) {
-                                    if (py >= fy + 20 && py <= fy + 28 + BOOT_BTN_H + 16) {
-                                        boot_now = 1;
-                                        break;
-                                    }
-                                    for (int r = 0; r < entry_count; r++) {
-                                        int ry = MENU_LIST_Y + r * (MENU_ROW_H + MENU_ROW_GAP);
-                                        if (py >= ry && py <= ry + MENU_ROW_H) {
-                                            if (r == selected && paused) {
-                                                boot_now = 1;
-                                            } else {
-                                                paused = 1;
-                                                selected = r;
-                                                render_menu(ctx, selected, last_sec, paused, mb_mounted);
-                                            }
-                                            break;
-                                        }
-                                    }
-                                }
-                                devs[i].moved_valid = 0;
+                                devs[i].in_contact = 1;
+                            } else {
+                                handle_touch_tap(ctx, &devs[i], &selected, &paused, &boot_now, last_sec, mb_mounted);
                                 if (boot_now) break;
                             }
                         }
                     } else if (ev.type == EV_KEY && ev.code == BTN_TOUCH && ev.value == 0) {
-                        if (devs[i].touching && devs[i].moved_valid) {
-                            devs[i].touching = 0;
-                            int px = (int)(((int64_t)(devs[i].cur_x - devs[i].min_x) * (int64_t)ctx->width) /
-                                           (devs[i].max_x - devs[i].min_x));
-                            int py = (int)(((int64_t)(devs[i].cur_y - devs[i].min_y) * (int64_t)ctx->height) /
-                                           (devs[i].max_y - devs[i].min_y));
-                            int fy = (int)ctx->height - FOOTER_H;
-                            if (px >= MENU_PAD && px <= (int)ctx->width - MENU_PAD) {
-                                if (py >= fy + 20 && py <= fy + 28 + BOOT_BTN_H + 16) {
-                                    boot_now = 1;
-                                    break;
-                                }
-                                for (int r = 0; r < entry_count; r++) {
-                                    int ry = MENU_LIST_Y + r * (MENU_ROW_H + MENU_ROW_GAP);
-                                    if (py >= ry && py <= ry + MENU_ROW_H) {
-                                        if (r == selected && paused) {
-                                            boot_now = 1;
-                                        } else {
-                                            paused = 1;
-                                            selected = r;
-                                            render_menu(ctx, selected, last_sec, paused, mb_mounted);
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                            devs[i].moved_valid = 0;
+                        handle_touch_tap(ctx, &devs[i], &selected, &paused, &boot_now, last_sec, mb_mounted);
+                        if (boot_now) break;
+                    } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+                        /* MT Protocol A release: SYN_REPORT with zero position events while in_contact */
+                        if (devs[i].in_contact && !devs[i].saw_mt_in_frame && devs[i].got_xy) {
+                            handle_touch_tap(ctx, &devs[i], &selected, &paused, &boot_now, last_sec, mb_mounted);
                             if (boot_now) break;
                         }
+                        devs[i].saw_mt_in_frame = 0;
                     }
                 }
             }
@@ -1369,6 +1381,14 @@ static int is_normal_android_boot(void) {
         cfg[len++] = '\n';
         cfg[len] = '\0';
         len += (size_t)read_proc_file("/proc/cmdline", cfg + len, sizeof(cfg) - len);
+    }
+
+    if (strstr(cfg, "androidboot.slot_suffix = \"_a\"") ||
+        strstr(cfg, "androidboot.slot_suffix=_a")) {
+        snprintf(active_slot_label, sizeof(active_slot_label), "Slot A");
+    } else if (strstr(cfg, "androidboot.slot_suffix = \"_b\"") ||
+               strstr(cfg, "androidboot.slot_suffix=_b")) {
+        snprintf(active_slot_label, sizeof(active_slot_label), "Slot B");
     }
 
     if (strstr(cfg, "androidboot.mode = \"charger\"") ||
